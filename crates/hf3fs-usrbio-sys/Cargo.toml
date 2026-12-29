@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The Lance Authors
+
+[package]
+name = "hf3fs-usrbio-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Thin C ABI bindings, runtime loader and mock simulator for 3FS USRBIO"
+
+[dependencies]
+libc = { workspace = true }
+libloading = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The Lance Authors
+
+[package]
+name = "lance-3fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Lance storage connector for DeepSeek 3FS USRBIO"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+hf3fs-usrbio-sys = { workspace = true }
+lance-core = { workspace = true }
+lance-io = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+object_store = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+lance = { workspace = true }
+lance-encoding = { workspace = true }
+lance-file = { workspace = true }
+lance-index = { workspace = true }
+lance-linalg = { workspace = true }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }
+tempfile = { workspace = true }
+
+[[test]]
+name = "fork_safety"
+harness = false
+
+[[test]]
+name = "fork_reactor_safety"
+harness = false

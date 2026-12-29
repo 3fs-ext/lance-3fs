@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lance-format/lance
+          ref: feat/reader-batch-ranges
+          path: lance
+      - uses: actions/checkout@v4
+        with:
+          path: lance-3fs
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust gates
+        working-directory: lance-3fs
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo tree -d
+          cargo test --workspace
+          cargo run -p lance-3fs-cli -- probe
+          cargo run -p lance-3fs-cli -- bench --mock --rows 2048 --take-batch 64
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lance-format/lance
+          ref: feat/reader-batch-ranges
+          path: lance
+      - uses: actions/checkout@v4
+        with:
+          path: lance-3fs
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python lockstep build and tests
+        working-directory: lance-3fs
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install "maturin>=1.7,<2" pytest pyarrow numpy
+          (cd python && cargo fmt --all -- --check)
+          (cd python && cargo clippy --all-targets -- -D warnings)
+          maturin develop --locked --manifest-path ../lance/python/Cargo.toml
+          maturin develop --locked
+          pytest -v python/tests/test_threefs_dataset.py
+          python python/examples/pytorch_dataloader.py --mock

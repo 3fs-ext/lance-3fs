@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The Lance Authors
+
+[package]
+name = "lance-3fs-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Diagnostics and benchmarks for lance-3fs"
+
+[[bin]]
+name = "lance-3fs-bench"
+path = "src/main.rs"
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+hf3fs-usrbio-sys = { workspace = true }
+lance = { workspace = true }
+lance-3fs = { workspace = true }
+lance-io = { workspace = true }
+libc = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

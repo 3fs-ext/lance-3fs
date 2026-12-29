@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pylance-3fs"
+version = "0.1.0"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+description = "DeepSeek 3FS USRBIO zero-copy storage connector for Lance"
+
+[tool.maturin]
+manifest-path = "python/Cargo.toml"
+python-source = "python/python"
+module-name = "lance_3fs._lance_3fs"
+bindings = "pyo3"

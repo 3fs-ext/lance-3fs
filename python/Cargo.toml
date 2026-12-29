@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The Lance Authors
+
+[package]
+name = "pylance-3fs-ext"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+license = "Apache-2.0"
+
+[workspace]
+resolver = "3"
+
+[lib]
+name = "_lance_3fs"
+crate-type = ["cdylib"]
+
+[dependencies]
+lance-3fs = { path = "../crates/lance-3fs" }
+hf3fs-usrbio-sys = { path = "../crates/hf3fs-usrbio-sys" }
+lance-core = { path = "../../lance/rust/lance-core", features = ["metrics"] }
+lance-io = { path = "../../lance/rust/lance-io", features = ["metrics"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
+libc = "0.2"
+bytes = "1"
