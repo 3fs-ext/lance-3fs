@@ -49,6 +49,10 @@ pub trait UsrBioSys: Send + Sync + std::fmt::Debug + 'static {
         ThreeFsAbiGeneration::Main
     }
 
+    /// Bytes of shared memory required for an ioring with `entries` slots
+    /// (`hf3fs_ior_size` when the loaded library exports it).
+    fn ior_size(&self, entries: i32) -> usize;
+
     fn is_hf3fs(&self, fd: RawFd) -> bool;
 
     /// Production entry point: pure-Rust mount resolution (`HF3FS_IOC_GET_MAGIC_NUM`
@@ -215,6 +219,10 @@ impl<R: RawUsrBio> NormalizedUsrBio<R> {
 impl<R: RawUsrBio> UsrBioSys for NormalizedUsrBio<R> {
     fn abi_generation(&self) -> ThreeFsAbiGeneration {
         self.raw.abi_generation()
+    }
+
+    fn ior_size(&self, entries: i32) -> usize {
+        self.raw.ior_size(entries)
     }
 
     fn is_hf3fs(&self, fd: RawFd) -> bool {

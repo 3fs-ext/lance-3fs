@@ -23,6 +23,22 @@ pub const HF3FS_REG_FD_DUPFD: u64 = 2;
 /// `hf3fs_iorcreate4` / `hf3fs_iorcreate5` strict batch flag from vnext.
 pub const HF3FS_IOR_STRICT_BATCH: u64 = 4;
 
+/// `hf3fs_iorcreate4` read flags (`hf3fs_usrbio.h` / `hf3fs_fuse_io.h`).
+pub const HF3FS_IOR_ALLOW_READ_UNCOMMITTED: u64 = 1;
+pub const HF3FS_IOR_FORBID_READ_HOLES: u64 = 2;
+
+/// 3FS FUSE ioctl `_IOR('h', 11, uint32_t)` (`HF3FS_IOC_FSYNC`, force fsync);
+/// present in both `main` (`fuse.h`) and `vnext` (`fuse.h`).
+pub const HF3FS_IOC_FSYNC: libc::c_ulong = 0x8004_680b;
+
+/// Fallback implementation of `hf3fs_ior_size(entries)` for Linux 64-bit
+/// (`IoRing::bytesRequired(entries)`): 4 x 4-byte ring markers + `sem_t` (32B)
+/// + 4096B overhead + `(IoArgs 56 + IoCqe 24 + IoSqe 16) * (entries + 1)`.
+pub fn default_ior_size(entries: i32) -> usize {
+    let entries = entries.max(0) as usize;
+    4096 + 16 + 32 + 96 * (entries + 1)
+}
+
 /// Which 3FS USRBIO C ABI generation a loaded library/mock speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreeFsAbiGeneration {
@@ -168,6 +184,13 @@ pub trait RawUsrBio: Send + Sync + std::fmt::Debug + 'static {
     /// Detected/configured 3FS USRBIO ABI generation.
     fn abi_generation(&self) -> ThreeFsAbiGeneration {
         ThreeFsAbiGeneration::Main
+    }
+
+    /// C: `size_t hf3fs_ior_size(int entries)` — shared-memory bytes required
+    /// for an ioring with `entries` requested slots. Optional symbol; backends
+    /// without it fall back to [`default_ior_size`].
+    fn ior_size(&self, entries: i32) -> usize {
+        default_ior_size(entries)
     }
 
     /// C: `bool hf3fs_is_hf3fs(int fd)`.

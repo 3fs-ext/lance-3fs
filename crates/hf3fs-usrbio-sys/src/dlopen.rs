@@ -61,6 +61,7 @@ type FnWait = unsafe extern "C" fn(
     c_int,
     *const libc::timespec,
 ) -> c_int;
+type FnIorSize = unsafe extern "C" fn(c_int) -> usize;
 
 struct FnTable {
     is_hf3fs: Option<FnIsHf3fs>,
@@ -74,6 +75,7 @@ struct FnTable {
     prep_io: FnPrepIo,
     submit_ios: FnSubmit,
     wait_for_ios: FnWait,
+    ior_size: Option<FnIorSize>,
     abi_generation: ThreeFsAbiGeneration,
 }
 
@@ -177,6 +179,9 @@ impl DlopenRawUsrBio {
         let is_hf3fs = unsafe { lib.get::<FnIsHf3fs>(b"hf3fs_is_hf3fs\0") }
             .ok()
             .map(|s| *s);
+        let ior_size = unsafe { lib.get::<FnIorSize>(b"hf3fs_ior_size\0") }
+            .ok()
+            .map(|s| *s);
         Ok(FnTable {
             is_hf3fs,
             extract_mount_point: unsafe {
@@ -197,6 +202,7 @@ impl DlopenRawUsrBio {
             prep_io: unsafe { resolve_symbol::<FnPrepIo>(lib, path, b"hf3fs_prep_io\0")? },
             submit_ios: unsafe { resolve_symbol::<FnSubmit>(lib, path, b"hf3fs_submit_ios\0")? },
             wait_for_ios: unsafe { resolve_symbol::<FnWait>(lib, path, b"hf3fs_wait_for_ios\0")? },
+            ior_size,
             abi_generation: unsafe { detect_abi_generation(lib) },
         })
     }
@@ -214,6 +220,14 @@ impl DlopenRawUsrBio {
 impl RawUsrBio for DlopenRawUsrBio {
     fn abi_generation(&self) -> ThreeFsAbiGeneration {
         self.funcs.abi_generation
+    }
+
+    fn ior_size(&self, entries: c_int) -> usize {
+        match self.funcs.ior_size {
+            // SAFETY: symbol signature matches `hf3fs_ior_size(int)`.
+            Some(f) => unsafe { f(entries) },
+            None => crate::raw::default_ior_size(entries),
+        }
     }
 
     unsafe fn raw_is_hf3fs(&self, fd: c_int) -> bool {

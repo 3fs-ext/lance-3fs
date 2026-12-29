@@ -194,8 +194,9 @@ pub struct MockFaultConfig {
     execute_prepped_on_submit_error: AtomicBool,
     completion_delay_range: Mutex<Option<Range<Duration>>>,
     shuffle_completions: AtomicBool,
-    short_read_max_bytes: AtomicUsize, // 0 = disabled
-    inject_cqe_errno_once: AtomicI32,  // 0 = disabled, positive errno
+    short_read_max_bytes: AtomicUsize,  // 0 = disabled
+    short_write_max_bytes: AtomicUsize, // 0 = disabled
+    inject_cqe_errno_once: AtomicI32,   // 0 = disabled, positive errno
     prng_state: std::sync::atomic::AtomicU64,
 }
 
@@ -219,6 +220,7 @@ impl MockFaultConfig {
             completion_delay_range: Mutex::new(None),
             shuffle_completions: AtomicBool::new(false),
             short_read_max_bytes: AtomicUsize::new(0),
+            short_write_max_bytes: AtomicUsize::new(0),
             inject_cqe_errno_once: AtomicI32::new(0),
             prng_state: std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15),
         }
@@ -273,6 +275,11 @@ impl MockFaultConfig {
 
     pub fn set_short_read_max_bytes(&self, max: Option<usize>) {
         self.short_read_max_bytes
+            .store(max.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    pub fn set_short_write_max_bytes(&self, max: Option<usize>) {
+        self.short_write_max_bytes
             .store(max.unwrap_or(0), Ordering::SeqCst);
     }
 
@@ -389,7 +396,17 @@ impl MockIorState {
     }
 }
 
-type RegFds = Arc<Mutex<HashMap<c_int, c_int>>>;
+/// Registered-fd table entry in the mock.
+#[derive(Debug, Clone, Copy)]
+pub struct RegFdEntry {
+    pub dup_fd: c_int,
+    pub access_mode: c_int,
+    pub orig_ino: libc::ino_t,
+    pub orig_dev: libc::dev_t,
+    pub last_flags: u64,
+}
+
+type RegFds = Arc<Mutex<HashMap<c_int, RegFdEntry>>>;
 
 /// Mock implementation of the raw 3FS USRBIO C ABI.
 pub struct MockRawUsrBio {
@@ -405,6 +422,7 @@ pub struct MockRawUsrBio {
     is_hf3fs: AtomicBool,
     mount_point: Mutex<Option<Vec<u8>>>,
     recorded_prep_ios: Mutex<Option<Vec<RecordedPrepIo>>>,
+    recorded_ior_flags: Mutex<Vec<(bool, u64)>>,
     abi_generation: Mutex<ThreeFsAbiGeneration>,
 }
 
@@ -441,6 +459,7 @@ impl MockRawUsrBio {
             is_hf3fs: AtomicBool::new(true),
             mount_point: Mutex::new(Some(b"/mock/3fs".to_vec())),
             recorded_prep_ios: Mutex::new(None),
+            recorded_ior_flags: Mutex::new(Vec::new()),
             abi_generation: Mutex::new(ThreeFsAbiGeneration::Main),
         }
     }
@@ -497,6 +516,24 @@ impl MockRawUsrBio {
         }
     }
 
+    /// Flags recorded for the currently registered `fd`, if still registered.
+    pub fn last_reg_fd_flags(&self, fd: c_int) -> Option<u64> {
+        self.reg_fds
+            .lock()
+            .unwrap()
+            .get(&fd)
+            .map(|entry| entry.last_flags)
+    }
+
+    /// All `(for_read, flags)` passed to `raw_iorcreate4` since last clear.
+    pub fn recorded_ior_flags(&self) -> Vec<(bool, u64)> {
+        self.recorded_ior_flags.lock().unwrap().clone()
+    }
+
+    pub fn clear_recorded_ior_flags(&self) {
+        self.recorded_ior_flags.lock().unwrap().clear();
+    }
+
     fn get_ior(&self, ior: *const Hf3fsIor) -> Option<Arc<MockIorState>> {
         if ior.is_null() {
             return None;
@@ -518,6 +555,10 @@ fn spawn_batch_worker(
     reg_fds: RegFds,
 ) {
     std::thread::spawn(move || {
+        let for_read = {
+            let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.for_read
+        };
         let delay = faults.sample_delay();
         if !delay.is_zero() {
             std::thread::sleep(delay);
@@ -533,32 +574,56 @@ fn spawn_batch_worker(
             let result = if let Some(errno) = faults.take_cqe_errno() {
                 -(errno as i64)
             } else {
-                let dup_fd = reg_fds.lock().unwrap().get(&sqe.fd).copied();
-                match dup_fd {
+                let entry = reg_fds.lock().unwrap().get(&sqe.fd).copied();
+                match entry {
                     None => -(libc::EBADF as i64),
-                    Some(fd) => {
-                        let max_short = faults.short_read_max_bytes.load(Ordering::SeqCst);
-                        let wanted = if max_short > 0 {
-                            sqe.len.min(max_short as u64)
+                    Some(entry) => {
+                        // Emulate `usrbio_enforce_access = true`: the original
+                        // fd must still be open and refer to the same inode.
+                        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                        // SAFETY: valid stat buffer; fstat only reads metadata.
+                        let stat_rc = unsafe { libc::fstat(sqe.fd, &mut st) };
+                        if stat_rc < 0 || st.st_dev != entry.orig_dev || st.st_ino != entry.orig_ino
+                        {
+                            -(libc::EPERM as i64)
                         } else {
-                            sqe.len
-                        };
-                        // SAFETY: ptr/len were validated against the iov at
-                        // prep_io time and remain valid until CQE reap.
-                        let rc = unsafe {
-                            libc::pread(
-                                fd,
-                                sqe.ptr.cast::<c_void>(),
-                                wanted as usize,
-                                sqe.off as libc::off_t,
-                            )
-                        };
-                        if rc < 0 {
-                            -((std::io::Error::last_os_error()
-                                .raw_os_error()
-                                .unwrap_or(libc::EIO)) as i64)
-                        } else {
-                            rc as i64
+                            let max_short = if for_read {
+                                faults.short_read_max_bytes.load(Ordering::SeqCst)
+                            } else {
+                                faults.short_write_max_bytes.load(Ordering::SeqCst)
+                            };
+                            let wanted = if max_short > 0 {
+                                sqe.len.min(max_short as u64)
+                            } else {
+                                sqe.len
+                            };
+                            // SAFETY: ptr/len were validated against the iov at
+                            // prep_io time and remain valid until CQE reap;
+                            // `dup_fd` is owned by the registered-fd table.
+                            let rc = unsafe {
+                                if for_read {
+                                    libc::pread(
+                                        entry.dup_fd,
+                                        sqe.ptr.cast::<c_void>(),
+                                        wanted as usize,
+                                        sqe.off as libc::off_t,
+                                    )
+                                } else {
+                                    libc::pwrite(
+                                        entry.dup_fd,
+                                        sqe.ptr.cast::<c_void>(),
+                                        wanted as usize,
+                                        sqe.off as libc::off_t,
+                                    )
+                                }
+                            };
+                            if rc < 0 {
+                                -((std::io::Error::last_os_error()
+                                    .raw_os_error()
+                                    .unwrap_or(libc::EIO)) as i64)
+                            } else {
+                                rc as i64
+                            }
                         }
                     }
                 }
@@ -619,6 +684,20 @@ impl RawUsrBio for MockRawUsrBio {
         if let Some(errno) = self.faults.take_fail_next_reg_fd() {
             return errno.max(1);
         }
+        // SAFETY: fcntl F_GETFL reads file status flags for a valid fd.
+        let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if status < 0 {
+            return std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EBADF);
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid stat buffer; fstat only reads metadata.
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EBADF);
+        }
         // The mock keeps an internal duplicate so async reads stay safe even
         // if the caller closes the original fd; the return code follows the
         // selected ABI generation.
@@ -635,7 +714,16 @@ impl RawUsrBio for MockRawUsrBio {
                 (flags & HF3FS_REG_FD_DUPFD) != 0 && (flags & HF3FS_REG_FD_NO_DUPFD) == 0
             }
         };
-        table.insert(fd, dup_fd);
+        table.insert(
+            fd,
+            RegFdEntry {
+                dup_fd,
+                access_mode: status & libc::O_ACCMODE,
+                orig_ino: st.st_ino,
+                orig_dev: st.st_dev,
+                last_flags: flags,
+            },
+        );
         self.counters
             .shared()
             .reg_fd_calls
@@ -649,9 +737,9 @@ impl RawUsrBio for MockRawUsrBio {
 
     unsafe fn raw_dereg_fd(&self, fd: c_int) {
         let removed = self.reg_fds.lock().unwrap().remove(&fd);
-        if let Some(dup_fd) = removed {
+        if let Some(entry) = removed {
             // SAFETY: dup_fd is owned by the table entry.
-            unsafe { libc::close(dup_fd) };
+            unsafe { libc::close(entry.dup_fd) };
             self.counters
                 .shared()
                 .dereg_fd_calls
@@ -801,6 +889,10 @@ impl RawUsrBio for MockRawUsrBio {
         ior_ref.priority = 0;
         ior_ref.timeout = timeout;
         ior_ref.flags = flags;
+        self.recorded_ior_flags
+            .lock()
+            .unwrap()
+            .push((for_read, flags));
         self.counters
             .shared()
             .ior_create_calls
@@ -872,20 +964,26 @@ impl RawUsrBio for MockRawUsrBio {
         if p < base || end > base.saturating_add(iov_ref.size) {
             return -libc::EINVAL;
         }
-        if !self.reg_fds.lock().unwrap().contains_key(&fd) {
+        let Some(entry) = self.reg_fds.lock().unwrap().get(&fd).copied() else {
             return -libc::EBADF;
+        };
+        // Match FuseIo.cc:1253-1256: reject reads on O_WRONLY and writes on
+        // O_RDONLY.
+        let access = entry.access_mode & libc::O_ACCMODE;
+        if (read && access == libc::O_WRONLY) || (!read && access == libc::O_RDONLY) {
+            return -libc::EACCES;
         }
         let Some(state) = self.get_ior(ior) else {
             return -libc::EINVAL;
         };
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.for_read != read {
+            return -libc::EINVAL;
+        }
         // One-shot mid-batch prep failure injection.
         let seq = self.faults.prep_counter.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(errno) = self.faults.take_fail_nth_prep(seq) {
             return -errno;
-        }
-        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.for_read != read {
-            return -libc::EINVAL;
         }
         let Some(slot) = inner.free_slots.pop_front() else {
             return -libc::EAGAIN;
@@ -1038,16 +1136,23 @@ impl RawUsrBio for MockRawUsrBio {
 mod tests {
     use super::*;
     use crate::normalize::{NormalizedUsrBio, SysError, UsrBioSys};
+    use crate::raw::{HF3FS_IOR_FORBID_READ_HOLES, HF3FS_IOR_STRICT_BATCH, default_ior_size};
     use std::ffi::CString;
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
-    fn temp_file_with(data: &[u8]) -> (std::path::PathBuf, std::fs::File) {
+    fn unique_temp_path(tag: &str) -> std::path::PathBuf {
         let n = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("lance-3fs-mock-{}-{}.bin", std::process::id(), n));
+        std::env::temp_dir().join(format!(
+            "lance-3fs-mock-{}-{n}-{tag}.bin",
+            std::process::id()
+        ))
+    }
+
+    fn temp_file_with(data: &[u8]) -> (std::path::PathBuf, std::fs::File) {
+        let path = unique_temp_path("read");
         let mut f = std::fs::File::options()
             .read(true)
             .write(true)
@@ -1264,6 +1369,7 @@ mod tests {
         // vnext default (flags=0) registers without dup and returns 0.
         let rc = unsafe { sys.raw().raw_reg_fd(fd, 0) };
         assert_eq!(rc, 0);
+        assert_eq!(sys.raw().last_reg_fd_flags(fd), Some(0));
         assert_eq!(counters.reg_fd_calls(), 1);
         assert_eq!(counters.live_reg_fds(), 1);
         // Duplicate registration is still EINVAL.
@@ -1273,6 +1379,7 @@ mod tests {
         let fd2 = file2.as_raw_fd();
         let rc2 = unsafe { sys.raw().raw_reg_fd(fd2, HF3FS_REG_FD_DUPFD) };
         assert!(rc2 < 0, "expected -dupfd, got {rc2}");
+        assert_eq!(sys.raw().last_reg_fd_flags(fd2), Some(HF3FS_REG_FD_DUPFD));
         assert_eq!(counters.live_reg_fds(), 2);
         // NO_DUPFD wins when both flags are set.
         let (path3, file3) = temp_file_with(b"vnext-reg-fd-nodup");
@@ -1282,6 +1389,10 @@ mod tests {
                 .raw_reg_fd(fd3, HF3FS_REG_FD_DUPFD | HF3FS_REG_FD_NO_DUPFD)
         };
         assert_eq!(rc3, 0);
+        assert_eq!(
+            sys.raw().last_reg_fd_flags(fd3),
+            Some(HF3FS_REG_FD_DUPFD | HF3FS_REG_FD_NO_DUPFD)
+        );
         assert_eq!(counters.live_reg_fds(), 3);
 
         unsafe { sys.dereg_fd(fd) };
@@ -1292,6 +1403,292 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path2);
         let _ = std::fs::remove_file(path3);
+    }
+
+    #[test]
+    fn mock_write_ring_pwrite_roundtrip() {
+        let raw = MockRawUsrBio::new();
+        let sys = NormalizedUsrBio::new(raw);
+        let counters = sys.raw().counters();
+        let mount = CString::new("/mock/3fs").unwrap();
+
+        let path = unique_temp_path("write");
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let fd = file.as_raw_fd();
+        unsafe { sys.reg_fd(fd, 0) }.unwrap();
+        assert_eq!(sys.raw().last_reg_fd_flags(fd), Some(0));
+
+        let mut iov = Hf3fsIov::zeroed();
+        unsafe { sys.iov_create(&mut iov, &mount, 8192, 0, -1) }.unwrap();
+        let mut ior = Hf3fsIor::zeroed();
+        unsafe { sys.ior_create4(&mut ior, &mount, 4, false, 0, 0, -1, 0) }.unwrap();
+        let base = iov.base;
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        // SAFETY: `base..base+payload.len()` lies inside the 8192-byte iov.
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), base, payload.len()) };
+        let slot = unsafe { sys.prep_io(&ior, &iov, false, base, fd, 13, payload.len() as u64, 7) }
+            .unwrap();
+        assert!((0..4).contains(&slot));
+
+        unsafe { sys.submit_ios(&ior) }.unwrap();
+        let mut cqes = [Hf3fsCqe::zeroed(); 1];
+        let deadline = current_realtime_plus(Duration::from_secs(5));
+        let n = unsafe { sys.wait_for_ios(&ior, &mut cqes, 1, Some(&deadline)) }.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].result, payload.len() as i64);
+        assert_eq!(cqes[0].userdata, 7usize as *const c_void);
+
+        unsafe { sys.dereg_fd(fd) };
+        unsafe { sys.ior_destroy(&mut ior) };
+        unsafe { sys.iov_destroy(&mut iov) };
+        drop(file);
+
+        let on_disk = std::fs::read(&path).unwrap();
+        assert_eq!(on_disk.len(), 13 + payload.len());
+        assert!(on_disk[..13].iter().all(|b| *b == 0));
+        assert_eq!(&on_disk[13..], payload.as_slice());
+        assert_eq!(counters.live_reg_fds(), 0);
+        assert_eq!(counters.live_iovs(), 0);
+        assert_eq!(counters.live_iors(), 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mock_access_mode_directional_and_ring_mismatch() {
+        let raw = MockRawUsrBio::new();
+        let sys = NormalizedUsrBio::new(raw);
+        let mount = CString::new("/mock/3fs").unwrap();
+        let mut iov = Hf3fsIov::zeroed();
+        unsafe { sys.iov_create(&mut iov, &mount, 4096, 0, -1) }.unwrap();
+        let base = iov.base;
+        let mut ior_read = Hf3fsIor::zeroed();
+        unsafe { sys.ior_create4(&mut ior_read, &mount, 4, true, 0, 0, -1, 0) }.unwrap();
+        let mut ior_write = Hf3fsIor::zeroed();
+        unsafe { sys.ior_create4(&mut ior_write, &mount, 4, false, 0, 0, -1, 0) }.unwrap();
+
+        let ro_path = unique_temp_path("ro");
+        std::fs::write(&ro_path, b"readonly").unwrap();
+        let ro_file = std::fs::File::open(&ro_path).unwrap();
+        let ro_fd = ro_file.as_raw_fd();
+        unsafe { sys.reg_fd(ro_fd, 0) }.unwrap();
+
+        // Write on O_RDONLY -> EACCES.
+        let err = unsafe { sys.prep_io(&ior_write, &iov, false, base, ro_fd, 0, 4, 1) };
+        assert_eq!(err, Err(SysError::Errno(libc::EACCES)));
+        // Read on O_RDONLY with read ring is allowed.
+        let ok = unsafe { sys.prep_io(&ior_read, &iov, true, base, ro_fd, 0, 4, 1) };
+        assert!(ok.is_ok());
+        unsafe { sys.submit_ios(&ior_read) }.unwrap();
+        let mut cqes = [Hf3fsCqe::zeroed(); 1];
+        let deadline = current_realtime_plus(Duration::from_secs(5));
+        let n = unsafe { sys.wait_for_ios(&ior_read, &mut cqes, 1, Some(&deadline)) }.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].result, 4);
+        assert_eq!(unsafe { std::slice::from_raw_parts(base, 4) }, b"read");
+
+        let wo_path = unique_temp_path("wo");
+        let wo_file = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&wo_path)
+            .unwrap();
+        let wo_fd = wo_file.as_raw_fd();
+        unsafe { sys.reg_fd(wo_fd, 0) }.unwrap();
+        // Read on O_WRONLY -> EACCES.
+        let err = unsafe { sys.prep_io(&ior_read, &iov, true, base, wo_fd, 0, 4, 2) };
+        assert_eq!(err, Err(SysError::Errno(libc::EACCES)));
+
+        // Direction mismatch on an O_RDWR fd -> EINVAL (access mode allowed).
+        let rw_path = unique_temp_path("rw");
+        let rw_file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&rw_path)
+            .unwrap();
+        let rw_fd = rw_file.as_raw_fd();
+        unsafe { sys.reg_fd(rw_fd, 0) }.unwrap();
+        let err = unsafe { sys.prep_io(&ior_write, &iov, true, base, rw_fd, 0, 4, 3) };
+        assert_eq!(err, Err(SysError::Errno(libc::EINVAL)));
+        let err = unsafe { sys.prep_io(&ior_read, &iov, false, base, rw_fd, 0, 4, 4) };
+        assert_eq!(err, Err(SysError::Errno(libc::EINVAL)));
+
+        unsafe { sys.dereg_fd(ro_fd) };
+        unsafe { sys.dereg_fd(wo_fd) };
+        unsafe { sys.dereg_fd(rw_fd) };
+        unsafe { sys.ior_destroy(&mut ior_read) };
+        unsafe { sys.ior_destroy(&mut ior_write) };
+        unsafe { sys.iov_destroy(&mut iov) };
+        drop(ro_file);
+        drop(wo_file);
+        drop(rw_file);
+        let _ = std::fs::remove_file(ro_path);
+        let _ = std::fs::remove_file(wo_path);
+        let _ = std::fs::remove_file(rw_path);
+    }
+
+    #[test]
+    fn mock_early_close_and_fd_reuse_return_eperm() {
+        let raw = MockRawUsrBio::new();
+        let sys = NormalizedUsrBio::new(raw);
+        let mount = CString::new("/mock/3fs").unwrap();
+        let mut iov = Hf3fsIov::zeroed();
+        unsafe { sys.iov_create(&mut iov, &mount, 4096, 0, -1) }.unwrap();
+        let base = iov.base;
+        let mut ior = Hf3fsIor::zeroed();
+        unsafe { sys.ior_create4(&mut ior, &mount, 4, false, 0, 0, -1, 0) }.unwrap();
+
+        // Case 1: original fd closed before CQE -> -EPERM.
+        let path1 = unique_temp_path("early-close");
+        let file1 = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path1)
+            .unwrap();
+        let fd1 = file1.as_raw_fd();
+        unsafe { sys.reg_fd(fd1, 0) }.unwrap();
+        let slot = unsafe { sys.prep_io(&ior, &iov, false, base, fd1, 0, 8, 1) }.unwrap();
+        assert!((0..4).contains(&slot));
+        drop(file1); // closes fd1
+        unsafe { sys.submit_ios(&ior) }.unwrap();
+        let mut cqes = [Hf3fsCqe::zeroed(); 1];
+        let deadline = current_realtime_plus(Duration::from_secs(5));
+        let n = unsafe { sys.wait_for_ios(&ior, &mut cqes, 1, Some(&deadline)) }.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].result, -(libc::EPERM as i64));
+        unsafe { sys.dereg_fd(fd1) }; // table entry still keyed by integer
+
+        // Case 2: fd number reused by another file (inode mismatch) -> -EPERM.
+        let path2 = unique_temp_path("reuse-a");
+        let file2 = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path2)
+            .unwrap();
+        let path3 = unique_temp_path("reuse-b");
+        std::fs::write(&path3, b"other inode").unwrap();
+        let file3 = std::fs::File::open(&path3).unwrap();
+        let fd2 = file2.as_raw_fd();
+        unsafe { sys.reg_fd(fd2, 0) }.unwrap();
+        let slot2 = unsafe { sys.prep_io(&ior, &iov, false, base, fd2, 0, 8, 2) }.unwrap();
+        assert!((0..4).contains(&slot2));
+        // Replace fd2's file description with file3's inode atomically.
+        // SAFETY: both fds are valid; dup2 closes the old target description.
+        let rc = unsafe { libc::dup2(file3.as_raw_fd(), fd2) };
+        assert!(rc >= 0);
+        unsafe { sys.submit_ios(&ior) }.unwrap();
+        let n = unsafe { sys.wait_for_ios(&ior, &mut cqes, 1, Some(&deadline)) }.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].result, -(libc::EPERM as i64));
+        unsafe { sys.dereg_fd(fd2) };
+        drop(file2); // closes fd2, which currently aliases file3's inode
+        drop(file3);
+        unsafe { sys.ior_destroy(&mut ior) };
+        unsafe { sys.iov_destroy(&mut iov) };
+        let _ = std::fs::remove_file(path1);
+        let _ = std::fs::remove_file(path2);
+        let _ = std::fs::remove_file(path3);
+    }
+
+    #[test]
+    fn mock_short_write_ior_flags_and_ior_size() {
+        let faults = Arc::new(MockFaultConfig::new());
+        let raw = MockRawUsrBio::with_faults(Arc::clone(&faults));
+        let sys = NormalizedUsrBio::new(raw);
+        let mount = CString::new("/mock/3fs").unwrap();
+
+        // ior_size matches the documented 64-bit formula.
+        assert_eq!(sys.ior_size(1024), 102_544);
+        assert_eq!(sys.ior_size(0), 4_240);
+        assert_eq!(default_ior_size(1024), 102_544);
+
+        // recorded_ior_flags records every created ring in order.
+        sys.raw().clear_recorded_ior_flags();
+        let mut ior_read = Hf3fsIor::zeroed();
+        unsafe {
+            sys.ior_create4(
+                &mut ior_read,
+                &mount,
+                4,
+                true,
+                0,
+                0,
+                -1,
+                HF3FS_IOR_STRICT_BATCH | HF3FS_IOR_FORBID_READ_HOLES,
+            )
+        }
+        .unwrap();
+        let mut ior_write = Hf3fsIor::zeroed();
+        unsafe {
+            sys.ior_create4(
+                &mut ior_write,
+                &mount,
+                4,
+                false,
+                0,
+                0,
+                -1,
+                HF3FS_IOR_STRICT_BATCH,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            sys.raw().recorded_ior_flags(),
+            vec![
+                (true, HF3FS_IOR_STRICT_BATCH | HF3FS_IOR_FORBID_READ_HOLES),
+                (false, HF3FS_IOR_STRICT_BATCH),
+            ]
+        );
+        sys.raw().clear_recorded_ior_flags();
+        assert!(sys.raw().recorded_ior_flags().is_empty());
+
+        // short_write clamps the number of bytes pwritten.
+        let path = unique_temp_path("short-write");
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let fd = file.as_raw_fd();
+        unsafe { sys.reg_fd(fd, 0) }.unwrap();
+        let mut iov = Hf3fsIov::zeroed();
+        unsafe { sys.iov_create(&mut iov, &mount, 4096, 0, -1) }.unwrap();
+        let base = iov.base;
+        let payload = [0xABu8; 16];
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), base, payload.len()) };
+        faults.set_short_write_max_bytes(Some(4));
+        let slot = unsafe { sys.prep_io(&ior_write, &iov, false, base, fd, 0, 16, 9) }.unwrap();
+        assert!((0..4).contains(&slot));
+        unsafe { sys.submit_ios(&ior_write) }.unwrap();
+        let mut cqes = [Hf3fsCqe::zeroed(); 1];
+        let deadline = current_realtime_plus(Duration::from_secs(5));
+        let n = unsafe { sys.wait_for_ios(&ior_write, &mut cqes, 1, Some(&deadline)) }.unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].result, 4);
+        assert_eq!(std::fs::read(&path).unwrap(), &[0xABu8; 4]);
+        faults.set_short_write_max_bytes(None);
+
+        unsafe { sys.dereg_fd(fd) };
+        unsafe { sys.ior_destroy(&mut ior_read) };
+        unsafe { sys.ior_destroy(&mut ior_write) };
+        unsafe { sys.iov_destroy(&mut iov) };
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 
     fn current_realtime_plus(dur: Duration) -> libc::timespec {

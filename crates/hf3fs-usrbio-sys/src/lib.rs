@@ -28,6 +28,8 @@ pub use normalize::{
     unescape_mountinfo_field,
 };
 pub use raw::{
-    HF3FS_IOC_GET_MAGIC_NUM, HF3FS_IOR_STRICT_BATCH, HF3FS_REG_FD_DUPFD, HF3FS_REG_FD_NO_DUPFD,
+    HF3FS_IOC_FSYNC, HF3FS_IOC_GET_MAGIC_NUM, HF3FS_IOR_ALLOW_READ_UNCOMMITTED,
+    HF3FS_IOR_FORBID_READ_HOLES, HF3FS_IOR_STRICT_BATCH, HF3FS_REG_FD_DUPFD, HF3FS_REG_FD_NO_DUPFD,
     HF3FS_SUPER_MAGIC, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio, ThreeFsAbiGeneration,
+    default_ior_size,
 };
