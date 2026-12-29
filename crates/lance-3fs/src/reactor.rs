@@ -187,6 +187,7 @@ struct ShardCore {
     reaper_poll_ms: u64,
     io_hang_warn_ms: u64,
     shutdown_drain_timeout_ms: u64,
+    reaper_ready: AtomicBool,
     stats: ShardStatsInner,
 }
 
@@ -338,6 +339,7 @@ impl UsrBioShard {
             reaper_poll_ms: config.reaper_poll_ms,
             io_hang_warn_ms: config.io_hang_warn_ms,
             shutdown_drain_timeout_ms: config.shutdown_drain_timeout_ms,
+            reaper_ready: AtomicBool::new(false),
             stats: ShardStatsInner::default(),
         });
 
@@ -371,6 +373,10 @@ impl UsrBioShard {
     #[allow(dead_code)]
     pub fn stats(&self) -> ShardStatsSnapshot {
         self.core.stats.snapshot()
+    }
+
+    pub(crate) fn is_reaper_ready(&self) -> bool {
+        self.core.reaper_ready.load(Ordering::Acquire)
     }
 
     pub fn diagnostics(&self) -> ShardDiagnostics {
@@ -829,6 +835,7 @@ fn fail_reaper(core: &Arc<ShardCore>, err: SysError) {
 
 fn reaper_main(core: Arc<ShardCore>, done_tx: SyncSender<ShutdownOutcome>) {
     let mut cqe_buf = [Hf3fsCqe::zeroed(); 256];
+    let mut first_wait = true;
     let outcome = 'outer: loop {
         if core.shutdown.load(Ordering::SeqCst) && core.in_flight_count() == 0 {
             break 'outer ShutdownOutcome::Drained;
@@ -851,6 +858,10 @@ fn reaper_main(core: Arc<ShardCore>, done_tx: SyncSender<ShutdownOutcome>) {
             core.sys
                 .wait_for_ios(core.ior_ptr(), &mut cqe_buf, 1, Some(&deadline))
         };
+        if first_wait {
+            first_wait = false;
+            core.reaper_ready.store(true, Ordering::Release);
+        }
         match wait_res {
             Ok(0) => {
                 core.check_stalled_requests(core.io_hang_warn_ms);
@@ -1006,6 +1017,32 @@ impl UsrBioReactorPool {
 
     pub fn invalidate_file(&self, path: &Path) -> Option<Arc<RegisteredFile>> {
         self.fd_cache.invalidate(path)
+    }
+
+    /// Eagerly create all configured shards (shm iov + ior + eRDMA MR
+    /// registration) outside a timed benchmark window.
+    pub fn prewarm_shards(&self) -> Result<usize, ThreeFsError> {
+        self.check_owner_process()?;
+        for idx in 0..self.shards.len() {
+            self.get_or_create_shard(idx)?;
+        }
+        // Reaper threads initialize their USRBIO wait state asynchronously.
+        // Wait until every reaper has completed one wait cycle so its first
+        // read latency is not charged to a benchmark's timed window.
+        let wait_ms = self.config.reaper_poll_ms.saturating_add(1000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let all_ready = self.shards.iter().all(|slot| {
+                slot.lock()
+                    .as_ref()
+                    .is_some_and(|shard| shard.is_reaper_ready())
+            });
+            if all_ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(self.shards.len())
     }
 
     fn get_or_create_shard(&self, idx: usize) -> Result<Arc<UsrBioShard>, ThreeFsError> {

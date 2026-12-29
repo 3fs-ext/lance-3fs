@@ -8,8 +8,8 @@ Lance storage connector for DeepSeek 3FS via USRBIO (user-space ring-based zero-
 
 `lance-3fs` registers the `threefs://` URI scheme and splits I/O into two planes:
 
-- **Control plane / writes**: `object_store::local::LocalFileSystem` rooted at the
-  3FS FUSE mount (`LocalFileSystem::new_with_prefix(root_dir)`), using
+- **Control plane / writes**: `object_store::local::LocalFileSystem` rooted at `/`
+  (`LocalFileSystem::new()`), with paths resolved against the 3FS FUSE mount, using
   `put_opts(PutMode::Create)` staged-file + hard-link semantics for atomic
   manifest publication.
 - **Read data plane**: a custom `RangeReaderFactory` backed by 3FS USRBIO

@@ -582,6 +582,17 @@ impl ThreeFsStorageProvider {
         out
     }
 
+    /// Eagerly create all shards in every registered pool (used by benchmark
+    /// warmup to exclude shm/MR cold-start from measured timings).
+    pub fn prewarm_pools(&self) -> Result<usize, ThreeFsError> {
+        let pools: Vec<_> = self.shared.pools.pools.lock().values().cloned().collect();
+        let mut total = 0usize;
+        for pool in pools {
+            total += pool.prewarm_shards()?;
+        }
+        Ok(total)
+    }
+
     pub fn pool_diagnostics(&self) -> Vec<Vec<ShardDiagnostics>> {
         let mut out = Vec::new();
         for pool in self.shared.pools.pools.lock().values() {

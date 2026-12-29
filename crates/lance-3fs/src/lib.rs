@@ -3,7 +3,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! Lance storage connector for DeepSeek 3FS USRBIO (Milestone M1 foundations).
+//! Lance storage connector for DeepSeek 3FS USRBIO.
 
 pub mod config;
 pub mod error;

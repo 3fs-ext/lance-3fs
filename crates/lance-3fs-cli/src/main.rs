@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,10 +10,11 @@ use arrow_array::{
     ArrayRef, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator,
 };
 use arrow_schema::{DataType, Field, Schema};
+use futures::TryStreamExt;
 use hf3fs_usrbio_sys::{
     DlopenRawUsrBio, MockRawUsrBio, NormalizedUsrBio, UsrBioSys, resolve_3fs_mount_point,
 };
-use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance::dataset::{Dataset, ProjectionRequest, WriteMode, WriteParams};
 use lance::session::Session;
 use lance_3fs::{ThreeFsConfig, ThreeFsStorageProvider, register_threefs_provider};
 
@@ -131,6 +133,10 @@ async fn bench(args: &[String]) -> Result<(), String> {
     let mut mock = false;
     let mut rows: usize = 8192;
     let mut take_batch: usize = 256;
+    let mut project: Option<String> = None;
+    let mut mode: String = "all".to_string();
+    let mut seed: u64 = 42;
+    let mut storage_opts: HashMap<String, String> = HashMap::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -150,6 +156,60 @@ async fn bench(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --take-batch".to_string())?;
                 i += 1;
+            }
+            "--project" if i + 1 < args.len() => {
+                project = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--mode" if i + 1 < args.len() => {
+                match args[i + 1].as_str() {
+                    "all" | "scan" | "take" => mode = args[i + 1].clone(),
+                    other => {
+                        return Err(format!("invalid --mode {other} (expected all|scan|take)"));
+                    }
+                }
+                i += 1;
+            }
+            "--seed" if i + 1 < args.len() => {
+                seed = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --seed".to_string())?;
+                i += 1;
+            }
+            "--no-zero-copy" => {
+                storage_opts.insert("threefs_zero_copy".into(), "false".into());
+            }
+            "--shards" if i + 1 < args.len() => {
+                storage_opts.insert("threefs_shards".into(), args[i + 1].clone());
+                i += 1;
+            }
+            "--iov-mb" if i + 1 < args.len() => {
+                let mb: usize = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --iov-mb".to_string())?;
+                storage_opts.insert("threefs_iov_bytes".into(), (mb * 1024 * 1024).to_string());
+                i += 1;
+            }
+            "--entries" if i + 1 < args.len() => {
+                storage_opts.insert("threefs_ior_entries".into(), args[i + 1].clone());
+                i += 1;
+            }
+            "--batch-ranges" if i + 1 < args.len() => {
+                storage_opts.insert("threefs_max_batched_ranges".into(), args[i + 1].clone());
+                i += 1;
+            }
+            "--batch-bytes-mb" if i + 1 < args.len() => {
+                let mb: usize = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --batch-bytes-mb".to_string())?;
+                storage_opts.insert(
+                    "threefs_max_batched_read_bytes".into(),
+                    (mb * 1024 * 1024).to_string(),
+                );
+                i += 1;
+            }
+            "--strict-batch" => {
+                storage_opts.insert("threefs_strict_batch".into(), "true".into());
             }
             _ => {}
         }
@@ -199,38 +259,75 @@ async fn bench(args: &[String]) -> Result<(), String> {
     } else {
         lance::dataset::builder::DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::clone(&session))
+            .with_storage_options(storage_opts.clone())
             .load()
             .await
             .map_err(|e| e.to_string())?
     };
 
-    let start = Instant::now();
-    let scanned = dataset
-        .scan()
-        .try_into_batch()
-        .await
-        .map_err(|e| e.to_string())?;
-    let scan_elapsed = start.elapsed();
-    println!(
-        "[BENCH] scan rows={} elapsed_ms={:.3}",
-        scanned.num_rows(),
-        scan_elapsed.as_secs_f64() * 1000.0
-    );
+    let projection = if let Some(cols) = &project {
+        let refs: Vec<&str> = cols.split(',').filter(|x| !x.is_empty()).collect();
+        ProjectionRequest::from(dataset.schema().project(&refs).map_err(|e| e.to_string())?)
+    } else {
+        ProjectionRequest::from(dataset.schema().clone())
+    };
 
+    // Match legacy benchmark timing boundaries: dataset open/count_rows and
+    // USRBIO pool (shm + ior + eRDMA MR) creation happen before the timer.
     let n = dataset.count_rows(None).await.map_err(|e| e.to_string())?;
-    let k = take_batch.min(n);
-    let indices: Vec<u64> = (0..k).map(|i| (i * 7919 % n.max(1)) as u64).collect();
-    let start = Instant::now();
-    let taken = dataset
-        .take(&indices, dataset.schema().clone())
-        .await
-        .map_err(|e| e.to_string())?;
-    let take_elapsed = start.elapsed();
-    println!(
-        "[BENCH] take rows={} elapsed_ms={:.3}",
-        taken.num_rows(),
-        take_elapsed.as_secs_f64() * 1000.0
-    );
+    if n > 0 {
+        let _ = dataset
+            .take(&[0u64], projection.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = provider.prewarm_pools().map_err(|e| e.to_string())?;
+    let _ = dataset.io_stats_incremental();
+
+    if mode == "all" || mode == "scan" {
+        let start = Instant::now();
+        let mut scanner = dataset.scan();
+        if let Some(cols) = &project {
+            let refs: Vec<&str> = cols.split(',').filter(|x| !x.is_empty()).collect();
+            scanner.project(&refs).map_err(|e| e.to_string())?;
+        }
+        let mut stream = scanner.try_into_stream().await.map_err(|e| e.to_string())?;
+        let mut scanned_rows = 0usize;
+        while let Some(batch) = stream.try_next().await.map_err(|e| e.to_string())? {
+            scanned_rows += batch.num_rows();
+            std::hint::black_box(batch.num_columns());
+            drop(batch);
+        }
+        let scan_elapsed = start.elapsed();
+        println!(
+            "[BENCH] scan rows={} elapsed_ms={:.3}",
+            scanned_rows,
+            scan_elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    if mode == "all" || mode == "take" {
+        let k = take_batch.min(n);
+        let mut state = seed;
+        let mut indices = Vec::with_capacity(k);
+        for _ in 0..k {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            indices.push((state >> 33) % n.max(1) as u64);
+        }
+        let start = Instant::now();
+        let taken = dataset
+            .take(&indices, projection)
+            .await
+            .map_err(|e| e.to_string())?;
+        let take_elapsed = start.elapsed();
+        println!(
+            "[BENCH] take rows={} elapsed_ms={:.3}",
+            taken.num_rows(),
+            take_elapsed.as_secs_f64() * 1000.0
+        );
+    }
     let stats = dataset.io_stats_incremental();
     println!(
         "[BENCH] io read_iops={} read_bytes={} write_iops={} written_bytes={}",
@@ -245,7 +342,7 @@ async fn bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {

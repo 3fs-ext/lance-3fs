@@ -42,6 +42,11 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default)
 
 
+def normalize_backend(name: str) -> str:
+    """Canonical internal backend name (`usrbio_pr1`, `usrbio_pr2`, ...)."""
+    return name.strip().replace("-", "_")
+
+
 def log(msg: str) -> None:
     print(f"[bench] {msg}", flush=True)
 
@@ -285,13 +290,14 @@ class BenchmarkRunner:
             uri = self._file_uri(case["dataset"])
         else:
             uri = self._legacy_threefs_uri(case["dataset"])
+        legacy_backend = backend.replace("_", "-")
         argv = [
             binary,
             case["kind"],
             "--uri",
             uri,
             "--backend",
-            backend,
+            legacy_backend,
             "--mount",
             self.args.mount,
             "--runs",
@@ -315,7 +321,7 @@ class BenchmarkRunner:
                 "--entries",
                 str(self.args.entries),
             ]
-            if backend == "usrbio-pr2":
+            if legacy_backend == "usrbio-pr2":
                 argv += [
                     "--batch-ranges",
                     str(self.args.batch_ranges),
@@ -332,11 +338,34 @@ class BenchmarkRunner:
             uri = self._file_uri(case["dataset"])
         else:
             uri = self._threefs_uri(case["dataset"])
-        # Production CLI currently exposes `bench --uri --take-batch`; a
-        # future scan/take-only subcommand can be added without changing the
-        # driver contract.
+        # Production CLI takes the same pool/batch knobs as the legacy harness
+        # so `threefs_prod` and artifact baselines are comparable.
         take_batch = case.get("count", 1) if case["kind"] == "take" else case.get("take_batch", 1)
-        return [binary, "bench", "--uri", uri, "--take-batch", str(take_batch)]
+        argv = [
+            binary,
+            "bench",
+            "--uri",
+            uri,
+            "--take-batch",
+            str(take_batch),
+            "--mode",
+            str(case["kind"]),
+            "--shards",
+            str(self.args.shards),
+            "--iov-mb",
+            str(self.args.iov_mb),
+            "--entries",
+            str(self.args.entries),
+            "--batch-ranges",
+            str(self.args.batch_ranges),
+            "--batch-bytes-mb",
+            str(self.args.batch_bytes_mb),
+        ]
+        if case.get("project"):
+            argv += ["--project", case["project"]]
+        if case["kind"] == "take":
+            argv += ["--seed", str(case.get("seed", 42))]
+        return argv
 
     @staticmethod
     def _parse_legacy(stdout: str) -> dict[str, Any]:
@@ -715,8 +744,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wide-name", default=env("WIDE_DATASET", "wide_big_ds"))
     p.add_argument("--blob-name", default=env("BLOB_DATASET", "blob_big_ds"))
     p.add_argument("--take-counts", default=env("BENCH_TAKE_COUNTS", "1024,4096"))
-    p.add_argument("--backends", type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
-                   default=[x.strip() for x in env("BENCH_BACKENDS", "fuse,threefs_prod,usrbio_pr2").split(",") if x.strip()])
+    p.add_argument("--backends", type=lambda s: [normalize_backend(x) for x in s.split(",") if x.strip()],
+                   default=[normalize_backend(x) for x in env("BENCH_BACKENDS", "fuse,threefs_prod,usrbio_pr2").split(",") if x.strip()])
     p.add_argument("--prod-bin", default=env("REMOTE_PROD_BENCH_BIN", "/data/bench/lance-3fs-bench"))
     p.add_argument("--legacy-bin", default=env("REMOTE_LEGACY_BENCH_BIN", ""))
     p.add_argument("--shards", type=int, default=parse_int(env("BENCH_SHARDS", "32"), 32))

@@ -1159,7 +1159,8 @@ datasets_prepare() {
             ssh_client "set -e; '$remote_legacy' write --uri 'file://$wide_path' --rows $WIDE_BIG_ROWS --vec-dim $WIDE_BIG_VEC_DIM --payload-bytes $WIDE_BIG_PAYLOAD_BYTES --files $WIDE_BIG_FILES --page-mb $WIDE_BIG_PAGE_MB" \
                 || die "wide_big_ds creation failed"
             log "datasets: creating ~1 GiB $blob_path via $remote_legacy"
-            ssh_client "set -e; '$remote_legacy' write-blob --uri 'file://$blob_path' --rows $BLOB_BIG_ROWS --blob-mb $BLOB_BIG_BLOB_MB --files $BLOB_BIG_FILES --page-mb $BLOB_BIG_PAGE_MB" \
+            local blob_payload_bytes=$((BLOB_BIG_BLOB_MB * 1024 * 1024))
+            ssh_client "set -e; '$remote_legacy' write --uri 'file://$blob_path' --rows $BLOB_BIG_ROWS --vec-dim 1 --payload-bytes $blob_payload_bytes --files $BLOB_BIG_FILES --page-mb $BLOB_BIG_PAGE_MB" \
                 || die "blob_big_ds creation failed"
         fi
     fi
