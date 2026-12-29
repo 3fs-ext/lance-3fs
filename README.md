@@ -183,6 +183,8 @@ async fn main() -> lance_core::Result<()> {
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
+# maturin >= 1.13 auto-installs the project's dev dependency group via `pip --group` (needs pip >= 25.1)
+python -m pip install --upgrade pip
 pip install "maturin>=1.7,<2" pyarrow numpy pytest torch
 
 # Build upstream pylance and pylance-3fs in lockstep
