@@ -52,6 +52,7 @@ def test_capsule_roundtrip_and_take(tmp_path):
     assert "shm_avail_bytes" in probe
     assert "rlimit_nofile" in probe
     assert "path_on_3fs" in probe
+    assert "abi_generation" in probe
 
 
 def test_lockstep_version_guard(monkeypatch):

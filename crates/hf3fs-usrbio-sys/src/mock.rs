@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::raw::{Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio};
+use crate::raw::{
+    HF3FS_REG_FD_DUPFD, HF3FS_REG_FD_NO_DUPFD, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio,
+    ThreeFsAbiGeneration,
+};
 
 /// Layout of the shared counter page placed at offset 0 of a `MAP_SHARED`
 /// anonymous mapping.
@@ -402,6 +405,7 @@ pub struct MockRawUsrBio {
     is_hf3fs: AtomicBool,
     mount_point: Mutex<Option<Vec<u8>>>,
     recorded_prep_ios: Mutex<Option<Vec<RecordedPrepIo>>>,
+    abi_generation: Mutex<ThreeFsAbiGeneration>,
 }
 
 impl fmt::Debug for MockRawUsrBio {
@@ -437,6 +441,7 @@ impl MockRawUsrBio {
             is_hf3fs: AtomicBool::new(true),
             mount_point: Mutex::new(Some(b"/mock/3fs".to_vec())),
             recorded_prep_ios: Mutex::new(None),
+            abi_generation: Mutex::new(ThreeFsAbiGeneration::Main),
         }
     }
 
@@ -462,6 +467,11 @@ impl MockRawUsrBio {
 
     pub fn set_mount_point(&self, mount: Option<&str>) {
         *self.mount_point.lock().unwrap() = mount.map(|s| s.as_bytes().to_vec());
+    }
+
+    /// Switch the simulated USRBIO ABI generation (default: `Main`).
+    pub fn set_abi_generation(&self, generation: ThreeFsAbiGeneration) {
+        *self.abi_generation.lock().unwrap() = generation;
     }
 
     pub fn reset_prep_counter(&self) {
@@ -567,6 +577,10 @@ fn spawn_batch_worker(
 }
 
 impl RawUsrBio for MockRawUsrBio {
+    fn abi_generation(&self) -> ThreeFsAbiGeneration {
+        *self.abi_generation.lock().unwrap()
+    }
+
     unsafe fn raw_is_hf3fs(&self, fd: c_int) -> bool {
         fd >= 0 && self.is_hf3fs.load(Ordering::SeqCst)
     }
@@ -593,10 +607,11 @@ impl RawUsrBio for MockRawUsrBio {
         need
     }
 
-    unsafe fn raw_reg_fd(&self, fd: c_int, _flags: u64) -> c_int {
+    unsafe fn raw_reg_fd(&self, fd: c_int, flags: u64) -> c_int {
         if fd < 0 {
             return libc::EBADF;
         }
+        let abi = self.abi_generation();
         let mut table = self.reg_fds.lock().unwrap();
         if table.contains_key(&fd) {
             return libc::EINVAL;
@@ -604,6 +619,9 @@ impl RawUsrBio for MockRawUsrBio {
         if let Some(errno) = self.faults.take_fail_next_reg_fd() {
             return errno.max(1);
         }
+        // The mock keeps an internal duplicate so async reads stay safe even
+        // if the caller closes the original fd; the return code follows the
+        // selected ABI generation.
         // SAFETY: libc dup on a valid fd; returns -1 on error.
         let dup_fd = unsafe { libc::dup(fd) };
         if dup_fd < 0 {
@@ -611,6 +629,12 @@ impl RawUsrBio for MockRawUsrBio {
                 .raw_os_error()
                 .unwrap_or(libc::EMFILE);
         }
+        let dup_requested = match abi {
+            ThreeFsAbiGeneration::Main => true,
+            ThreeFsAbiGeneration::Vnext => {
+                (flags & HF3FS_REG_FD_DUPFD) != 0 && (flags & HF3FS_REG_FD_NO_DUPFD) == 0
+            }
+        };
         table.insert(fd, dup_fd);
         self.counters
             .shared()
@@ -620,7 +644,7 @@ impl RawUsrBio for MockRawUsrBio {
             .shared()
             .live_reg_fds
             .fetch_add(1, Ordering::SeqCst);
-        -dup_fd
+        if dup_requested { -dup_fd } else { 0 }
     }
 
     unsafe fn raw_dereg_fd(&self, fd: c_int) {
@@ -1225,6 +1249,49 @@ mod tests {
         unsafe { sys.ior_destroy(&mut ior) };
         unsafe { sys.iov_destroy(&mut iov) };
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mock_vnext_reg_fd_returns_zero_and_dereg_lifecycle() {
+        let raw = MockRawUsrBio::new();
+        raw.set_abi_generation(ThreeFsAbiGeneration::Vnext);
+        let counters = raw.counters();
+        let sys = NormalizedUsrBio::new(raw);
+        assert_eq!(sys.abi_generation(), ThreeFsAbiGeneration::Vnext);
+        let (path, file) = temp_file_with(b"vnext-reg-fd");
+        let fd = file.as_raw_fd();
+
+        // vnext default (flags=0) registers without dup and returns 0.
+        let rc = unsafe { sys.raw().raw_reg_fd(fd, 0) };
+        assert_eq!(rc, 0);
+        assert_eq!(counters.reg_fd_calls(), 1);
+        assert_eq!(counters.live_reg_fds(), 1);
+        // Duplicate registration is still EINVAL.
+        assert_eq!(unsafe { sys.raw().raw_reg_fd(fd, 0) }, libc::EINVAL);
+        // Legacy DUPFD flag still returns -dupfd under vnext.
+        let (path2, file2) = temp_file_with(b"vnext-reg-fd-dup");
+        let fd2 = file2.as_raw_fd();
+        let rc2 = unsafe { sys.raw().raw_reg_fd(fd2, HF3FS_REG_FD_DUPFD) };
+        assert!(rc2 < 0, "expected -dupfd, got {rc2}");
+        assert_eq!(counters.live_reg_fds(), 2);
+        // NO_DUPFD wins when both flags are set.
+        let (path3, file3) = temp_file_with(b"vnext-reg-fd-nodup");
+        let fd3 = file3.as_raw_fd();
+        let rc3 = unsafe {
+            sys.raw()
+                .raw_reg_fd(fd3, HF3FS_REG_FD_DUPFD | HF3FS_REG_FD_NO_DUPFD)
+        };
+        assert_eq!(rc3, 0);
+        assert_eq!(counters.live_reg_fds(), 3);
+
+        unsafe { sys.dereg_fd(fd) };
+        unsafe { sys.dereg_fd(fd2) };
+        unsafe { sys.dereg_fd(fd3) };
+        assert_eq!(counters.dereg_fd_calls(), 3);
+        assert_eq!(counters.live_reg_fds(), 0);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path2);
+        let _ = std::fs::remove_file(path3);
     }
 
     fn current_realtime_plus(dur: Duration) -> libc::timespec {

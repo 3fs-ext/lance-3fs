@@ -45,12 +45,14 @@ fn probe_environment<'py>(
     let dict = PyDict::new(py);
     dict.set_item("expected_lance_version", LANCE_UPSTREAM_VERSION)?;
     let lib_path_buf = lib_path.map(std::path::PathBuf::from);
-    let (lib_loaded, lib_error) = match DlopenRawUsrBio::load(lib_path_buf.as_deref()) {
-        Ok(_) => (true, None),
-        Err(e) => (false, Some(e.to_string())),
-    };
+    let (lib_loaded, lib_error, abi_generation) =
+        match DlopenRawUsrBio::load(lib_path_buf.as_deref()) {
+            Ok(lib) => (true, None, Some(lib.abi_generation().as_str())),
+            Err(e) => (false, Some(e.to_string()), None),
+        };
     dict.set_item("lib_loaded", lib_loaded)?;
     dict.set_item("lib_error", lib_error)?;
+    dict.set_item("abi_generation", abi_generation)?;
     let mut path_on_3fs = None;
     let mut mount_point = None;
     if let Some(p) = path.as_deref() {

@@ -27,4 +27,7 @@ pub use normalize::{
     normalize_reg_fd, normalize_zero_success, parse_hf3fs_mount_points, resolve_3fs_mount_point,
     unescape_mountinfo_field,
 };
-pub use raw::{HF3FS_SUPER_MAGIC, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio};
+pub use raw::{
+    HF3FS_IOC_GET_MAGIC_NUM, HF3FS_IOR_STRICT_BATCH, HF3FS_REG_FD_DUPFD, HF3FS_REG_FD_NO_DUPFD,
+    HF3FS_SUPER_MAGIC, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio, ThreeFsAbiGeneration,
+};

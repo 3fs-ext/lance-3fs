@@ -8,6 +8,7 @@ use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,7 +16,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use hf3fs_usrbio_sys::{Hf3fsCqe, Hf3fsIor, SysError, UsrBioSys};
+use hf3fs_usrbio_sys::{
+    HF3FS_IOR_STRICT_BATCH, Hf3fsCqe, Hf3fsIor, SysError, ThreeFsAbiGeneration, UsrBioSys,
+};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -282,6 +285,21 @@ impl UsrBioShard {
         .map_err(|e| map_shm_err(shard_id, config.iov_bytes, e))?;
 
         let mut ior = Hf3fsIor::zeroed();
+        let ior_flags = if config.strict_batch {
+            if sys.abi_generation() == ThreeFsAbiGeneration::Vnext {
+                HF3FS_IOR_STRICT_BATCH
+            } else {
+                static STRICT_BATCH_MAIN_LOGGED: AtomicBool = AtomicBool::new(false);
+                if !STRICT_BATCH_MAIN_LOGGED.swap(true, Ordering::Relaxed) {
+                    log::info!(
+                        "lance-3fs: threefs_strict_batch=true ignored for main ABI library                          (HF3FS_IOR_STRICT_BATCH requires vnext)"
+                    );
+                }
+                0
+            }
+        } else {
+            0
+        };
         // SAFETY: `ior` is a valid zeroed output struct; mount_point is NUL terminated.
         if let Err(e) = unsafe {
             sys.ior_create4(
@@ -292,7 +310,7 @@ impl UsrBioShard {
                 0,
                 0,
                 config.numa_node,
-                0,
+                ior_flags,
             )
         } {
             drop(arena);
@@ -896,6 +914,25 @@ impl Drop for UsrBioReactorPool {
     }
 }
 
+/// Returns true when the mount advertises vnext `fd-reg` (memfd) buffers and
+/// the caller has not disabled it via `HF3FS_USRBIO_FD_REG=0`. `features` is a
+/// `/3fs-virt/iovs/features` symlink whose target (or file content) is `fd-reg`
+/// or `none`.
+fn mount_supports_fd_reg(mount_point: &CString) -> bool {
+    let mount_path = Path::new(std::ffi::OsStr::from_bytes(mount_point.as_bytes()));
+    let features_path = mount_path.join("3fs-virt/iovs/features");
+    let advertises = std::fs::read_link(&features_path)
+        .ok()
+        .is_some_and(|target| target.to_string_lossy().contains("fd-reg"))
+        || std::fs::read_to_string(&features_path)
+            .ok()
+            .is_some_and(|content| content.contains("fd-reg"));
+    if !advertises {
+        return false;
+    }
+    !matches!(std::env::var("HF3FS_USRBIO_FD_REG"), Ok(v) if v == "0")
+}
+
 impl UsrBioReactorPool {
     pub fn new(
         config: ThreeFsConfig,
@@ -903,17 +940,23 @@ impl UsrBioReactorPool {
         mount_point: CString,
     ) -> Result<Arc<Self>, ThreeFsError> {
         config.validate()?;
-        match config.check_dev_shm_soft_budget() {
-            ShmBudgetCheck::Insufficient {
-                required_bytes,
-                avail_bytes,
-            } if !config.fallback_pread_on_shm_exhausted => {
-                return Err(ThreeFsError::ShmBudgetInsufficient {
+        if mount_supports_fd_reg(&mount_point) {
+            log::debug!(
+                "lance-3fs: mount advertises fd-reg buffers; skipping /dev/shm budget check"
+            );
+        } else {
+            match config.check_dev_shm_soft_budget() {
+                ShmBudgetCheck::Insufficient {
                     required_bytes,
                     avail_bytes,
-                });
+                } if !config.fallback_pread_on_shm_exhausted => {
+                    return Err(ThreeFsError::ShmBudgetInsufficient {
+                        required_bytes,
+                        avail_bytes,
+                    });
+                }
+                check => warn_shm_once(&check),
             }
-            check => warn_shm_once(&check),
         }
         let pid_guard = PidGuard::new();
         let fd_cache = RegisteredFdCache::new(Arc::clone(&sys), config.max_cached_fds)?;
@@ -1380,6 +1423,55 @@ mod tests {
             test_config(shards, iov_bytes, ior_entries),
             Arc::new(MockFaultConfig::new()),
         )
+    }
+
+    #[test]
+    fn fd_reg_features_detection_and_pool_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let iovs = dir.path().join("3fs-virt/iovs");
+        std::fs::create_dir_all(&iovs).unwrap();
+        let mut cfg = test_config(4, 8 << 20, 32);
+        cfg.fallback_pread_on_shm_exhausted = false;
+        let mount = CString::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(!mount_supports_fd_reg(&mount));
+
+        // `features` symlink target may be `none` or `fd-reg`.
+        std::os::unix::fs::symlink("none", iovs.join("features")).unwrap();
+        assert!(!mount_supports_fd_reg(&mount));
+        std::fs::remove_file(iovs.join("features")).unwrap();
+        std::os::unix::fs::symlink("fd-reg", iovs.join("features")).unwrap();
+        assert!(mount_supports_fd_reg(&mount));
+
+        let raw = MockRawUsrBio::new();
+        let sys: Arc<dyn UsrBioSys> = Arc::new(NormalizedUsrBio::new(raw));
+        let _pool = UsrBioReactorPool::new(cfg, sys, mount).unwrap();
+    }
+
+    #[test]
+    fn strict_batch_flag_only_on_vnext() {
+        for (abi, expect) in [
+            (ThreeFsAbiGeneration::Vnext, true),
+            (ThreeFsAbiGeneration::Main, false),
+        ] {
+            let raw = MockRawUsrBio::new();
+            raw.set_abi_generation(abi);
+            let sys: Arc<dyn UsrBioSys> = Arc::new(NormalizedUsrBio::new(raw));
+            let mut cfg = test_config(1, 8 << 20, 16);
+            cfg.strict_batch = true;
+            cfg.max_batched_ranges = 8;
+            let pool =
+                UsrBioReactorPool::new(cfg, sys, CString::new("/mock/3fs").unwrap()).unwrap();
+            let shard = pool.get_or_create_shard(0).unwrap();
+            // SAFETY: test reads the immutable ior after creation, before submit.
+            let flags = unsafe { (*shard.core.ior_ptr()).flags };
+            assert_eq!(
+                flags & HF3FS_IOR_STRICT_BATCH != 0,
+                expect,
+                "abi={abi:?} flags={flags:#x}"
+            );
+            drop(shard);
+            drop(pool);
+        }
     }
 
     async fn wait_until<F: Fn() -> bool>(timeout: Duration, what: &str, f: F) {

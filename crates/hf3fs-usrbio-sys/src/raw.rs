@@ -7,8 +7,47 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt;
 
-/// 3FS FUSE superblock magic (`statfs.f_type`).
+/// 3FS FUSE superblock magic (`statfs.f_type` on compatible mounts; real FUSE
+/// mounts report the kernel `FUSE_SUPER_MAGIC` through `fstatfs`, so mount
+/// detection must prefer the ioctl below).
 pub const HF3FS_SUPER_MAGIC: i64 = 0x8f3f_5fff;
+
+/// 3FS FUSE ioctl `_IOR('h', 2, uint32_t)` (`HF3FS_IOC_GET_MAGIC_NUM` in
+/// `fuse.h`): writes `HF3FS_SUPER_MAGIC` into the supplied `u32` on a 3FS mount.
+pub const HF3FS_IOC_GET_MAGIC_NUM: libc::c_ulong = 0x8004_6802;
+
+/// `hf3fs_reg_fd` flags from vnext `hf3fs_fuse_io.h`.
+pub const HF3FS_REG_FD_NO_DUPFD: u64 = 1;
+pub const HF3FS_REG_FD_DUPFD: u64 = 2;
+
+/// `hf3fs_iorcreate4` / `hf3fs_iorcreate5` strict batch flag from vnext.
+pub const HF3FS_IOR_STRICT_BATCH: u64 = 4;
+
+/// Which 3FS USRBIO C ABI generation a loaded library/mock speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreeFsAbiGeneration {
+    /// Legacy `hf3fs_usrbio.h` generation (`main`): `reg_fd` always dups and
+    /// returns `-dupfd`; no strict-batch / shared-iov symbols.
+    Main,
+    /// `hf3fs_fuse_io.h` generation (`vnext`): `reg_fd` defaults to no-dupfd
+    /// returning `0`, exposes `hf3fs_iorcreate5` / `hf3fs_ior_get_fd` etc.
+    Vnext,
+}
+
+impl ThreeFsAbiGeneration {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Vnext => "vnext",
+        }
+    }
+}
+
+impl fmt::Display for ThreeFsAbiGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Matches C `struct hf3fs_iov` (312 bytes on 64-bit Linux).
 #[repr(C)]
@@ -126,6 +165,11 @@ unsafe impl Sync for Hf3fsCqe {}
 /// duration of the call and conform to the `hf3fs_usrbio.h` contract.
 #[allow(clippy::missing_safety_doc)]
 pub trait RawUsrBio: Send + Sync + std::fmt::Debug + 'static {
+    /// Detected/configured 3FS USRBIO ABI generation.
+    fn abi_generation(&self) -> ThreeFsAbiGeneration {
+        ThreeFsAbiGeneration::Main
+    }
+
     /// C: `bool hf3fs_is_hf3fs(int fd)`.
     unsafe fn raw_is_hf3fs(&self, fd: c_int) -> bool;
 

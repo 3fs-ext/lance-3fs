@@ -52,12 +52,14 @@ fn probe(args: &[String]) -> i32 {
         i += 1;
     }
     let lib_loaded = match DlopenRawUsrBio::load(lib_path.as_deref()) {
-        Ok(_) => {
+        Ok(lib) => {
             println!("[INFO] 3FS shared library: loaded");
+            println!("[INFO] abi_generation: {}", lib.abi_generation().as_str());
             true
         }
         Err(e) => {
             println!("[INFO] 3FS shared library: not found (expected on non-3FS hosts): {e}");
+            println!("[INFO] abi_generation: none");
             false
         }
     };

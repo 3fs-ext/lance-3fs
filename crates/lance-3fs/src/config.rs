@@ -66,6 +66,8 @@ pub struct ThreeFsConfig {
     pub prefers_lite_scheduler: bool,
     /// Allow fallback to local FUSE reader when path is not on 3FS; default false.
     pub fallback_non_3fs: bool,
+    /// Request strict-batch IOR submission on vnext libraries; default false.
+    pub strict_batch: bool,
 }
 
 fn soft_nofile_limit() -> u64 {
@@ -105,6 +107,7 @@ impl Default for ThreeFsConfig {
             io_parallelism: 64,
             prefers_lite_scheduler: false,
             fallback_non_3fs: false,
+            strict_batch: false,
         }
     }
 }
@@ -289,6 +292,9 @@ impl ThreeFsConfig {
                 "threefs_fallback_non_3fs" => {
                     cfg.fallback_non_3fs = parse_bool(value).map_err(invalid)?;
                 }
+                "threefs_strict_batch" => {
+                    cfg.strict_batch = parse_bool(value).map_err(invalid)?;
+                }
                 "threefs_transient_max_chunk" => {
                     return Err(ThreeFsError::InvalidConfig {
                         key: "threefs_transient_max_chunk",
@@ -344,6 +350,7 @@ fn leak_key(key: &str) -> &'static str {
         "threefs_io_parallelism" => "threefs_io_parallelism",
         "threefs_prefers_lite_scheduler" => "threefs_prefers_lite_scheduler",
         "threefs_fallback_non_3fs" => "threefs_fallback_non_3fs",
+        "threefs_strict_batch" => "threefs_strict_batch",
         _ => "threefs_options",
     }
 }
@@ -452,6 +459,7 @@ mod tests {
             ("threefs_io_parallelism", "32"),
             ("threefs_prefers_lite_scheduler", "true"),
             ("threefs_fallback_non_3fs", "true"),
+            ("threefs_strict_batch", "true"),
             ("threefs_unknown_future", "ignored"),
         ]
         .into_iter()
@@ -468,6 +476,8 @@ mod tests {
         assert_eq!(cfg.io_parallelism, 32);
         assert!(cfg.prefers_lite_scheduler);
         assert!(cfg.fallback_non_3fs);
+        assert!(cfg.strict_batch);
+        assert!(!ThreeFsConfig::default().strict_batch);
     }
 
     #[test]

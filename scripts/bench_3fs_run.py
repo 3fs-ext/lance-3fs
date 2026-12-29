@@ -158,7 +158,14 @@ class BenchmarkRunner:
         ]
 
     def _ssh_node_argv(self, host: str, remote_cmd: str) -> list[str]:
-        proxy = f"ProxyJump={self.args.ssh_user}@{self.args.client_public_ip}"
+        key = shlex.quote(self.args.ssh_key)
+        proxy = (
+            "ProxyCommand=ssh -i "
+            + key
+            + " -o BatchMode=yes -o StrictHostKeyChecking=no"
+            + " -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20"
+            + f" -W %h:%p {self.args.ssh_user}@{self.args.client_public_ip}"
+        )
         return self.ssh_base + [
             "-o",
             proxy,

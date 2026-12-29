@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use libloading::Library;
 
-use crate::raw::{HF3FS_SUPER_MAGIC, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio};
+use crate::raw::{Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio, ThreeFsAbiGeneration};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DlopenError {
@@ -74,6 +74,7 @@ struct FnTable {
     prep_io: FnPrepIo,
     submit_ios: FnSubmit,
     wait_for_ios: FnWait,
+    abi_generation: ThreeFsAbiGeneration,
 }
 
 pub struct DlopenRawUsrBio {
@@ -93,6 +94,7 @@ impl fmt::Debug for DlopenRawUsrBio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DlopenRawUsrBio")
             .field("path", &self.path)
+            .field("abi_generation", &self.funcs.abi_generation)
             .finish()
     }
 }
@@ -110,6 +112,24 @@ unsafe fn resolve_symbol<T: Copy>(
             .to_string(),
     })?;
     Ok(*sym)
+}
+
+/// Non-mandatory probe: vnext exports the newer `hf3fs_iorcreate5` /
+/// `hf3fs_ior_get_fd` symbols; main only has the legacy 21-symbol C surface.
+unsafe fn detect_abi_generation(lib: &Library) -> ThreeFsAbiGeneration {
+    // SAFETY: these symbols are only probed for presence, never called.
+    let is_vnext = unsafe {
+        lib.get::<unsafe extern "C" fn()>(b"hf3fs_iorcreate5\0")
+            .is_ok()
+            || lib
+                .get::<unsafe extern "C" fn()>(b"hf3fs_ior_get_fd\0")
+                .is_ok()
+    };
+    if is_vnext {
+        ThreeFsAbiGeneration::Vnext
+    } else {
+        ThreeFsAbiGeneration::Main
+    }
 }
 
 impl DlopenRawUsrBio {
@@ -177,22 +197,30 @@ impl DlopenRawUsrBio {
             prep_io: unsafe { resolve_symbol::<FnPrepIo>(lib, path, b"hf3fs_prep_io\0")? },
             submit_ios: unsafe { resolve_symbol::<FnSubmit>(lib, path, b"hf3fs_submit_ios\0")? },
             wait_for_ios: unsafe { resolve_symbol::<FnWait>(lib, path, b"hf3fs_wait_for_ios\0")? },
+            abi_generation: unsafe { detect_abi_generation(lib) },
         })
     }
 
     pub fn library_path(&self) -> &Path {
         &self.path
     }
+
+    /// Detected 3FS USRBIO ABI generation of the loaded shared library.
+    pub fn abi_generation(&self) -> ThreeFsAbiGeneration {
+        self.funcs.abi_generation
+    }
 }
 
 impl RawUsrBio for DlopenRawUsrBio {
+    fn abi_generation(&self) -> ThreeFsAbiGeneration {
+        self.funcs.abi_generation
+    }
+
     unsafe fn raw_is_hf3fs(&self, fd: c_int) -> bool {
         if let Some(f) = self.funcs.is_hf3fs {
             return unsafe { f(fd) };
         }
-        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::fstatfs(fd, &mut st) };
-        rc == 0 && st.f_type as i64 == HF3FS_SUPER_MAGIC
+        crate::normalize::fd_is_hf3fs(fd)
     }
 
     unsafe fn raw_extract_mount_point(

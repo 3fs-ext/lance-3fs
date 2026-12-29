@@ -238,6 +238,7 @@ pub struct PoolConfigKey {
     pub shutdown_drain_timeout_ms: u64,
     pub max_batched_ranges: usize,
     pub max_batched_read_bytes: u64,
+    pub strict_batch: bool,
 }
 
 impl From<&ThreeFsConfig> for PoolConfigKey {
@@ -255,6 +256,7 @@ impl From<&ThreeFsConfig> for PoolConfigKey {
             shutdown_drain_timeout_ms: c.shutdown_drain_timeout_ms,
             max_batched_ranges: c.max_batched_ranges,
             max_batched_read_bytes: c.max_batched_read_bytes,
+            strict_batch: c.strict_batch,
         }
     }
 }

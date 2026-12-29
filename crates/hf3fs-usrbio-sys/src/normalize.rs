@@ -14,7 +14,10 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::raw::{HF3FS_SUPER_MAGIC, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio};
+use crate::raw::{
+    HF3FS_IOC_GET_MAGIC_NUM, HF3FS_SUPER_MAGIC, Hf3fsCqe, Hf3fsIor, Hf3fsIov, RawUsrBio,
+    ThreeFsAbiGeneration,
+};
 
 /// Error returned by the normalized USRBIO layer. `Errno` always carries a
 /// positive POSIX errno value.
@@ -41,10 +44,16 @@ pub type MountRecord = (Vec<u8>, Option<(u32, u32)>);
 /// `hf3fs_usrbio.h` pointer-lifetime and alignment contracts.
 #[allow(clippy::missing_safety_doc)]
 pub trait UsrBioSys: Send + Sync + std::fmt::Debug + 'static {
+    /// 3FS USRBIO ABI generation behind this backend.
+    fn abi_generation(&self) -> ThreeFsAbiGeneration {
+        ThreeFsAbiGeneration::Main
+    }
+
     fn is_hf3fs(&self, fd: RawFd) -> bool;
 
-    /// Production entry point: pure-Rust mount resolution (fstatfs magic +
-    /// `/proc/self/mountinfo`), never invokes the C++-throwing C helper.
+    /// Production entry point: pure-Rust mount resolution (`HF3FS_IOC_GET_MAGIC_NUM`
+    /// ioctl with `fstatfs` fallback + `/proc/self/mountinfo`), never invokes the
+    /// C++-throwing C helper.
     fn resolve_mount_point(&self, path: &Path) -> SysResult<PathBuf>;
 
     unsafe fn reg_fd(&self, fd: RawFd, flags: u64) -> SysResult<()>;
@@ -204,6 +213,10 @@ impl<R: RawUsrBio> NormalizedUsrBio<R> {
 }
 
 impl<R: RawUsrBio> UsrBioSys for NormalizedUsrBio<R> {
+    fn abi_generation(&self) -> ThreeFsAbiGeneration {
+        self.raw.abi_generation()
+    }
+
     fn is_hf3fs(&self, fd: RawFd) -> bool {
         unsafe { self.raw.raw_is_hf3fs(fd) }
     }
@@ -369,23 +382,30 @@ fn open_for_fstat(path: &Path) -> SysResult<std::fs::File> {
     }
 }
 
-/// Pure-Rust production mount point resolution: verify `fstatfs` magic on an
+/// Returns true when `fd` is on a 3FS FUSE mount. Tries the 3FS-specific
+/// `HF3FS_IOC_GET_MAGIC_NUM` ioctl first (what `hf3fs_is_hf3fs` uses in both
+/// `main` and `vnext`), then falls back to `fstatfs` magic for compatibility
+/// with older/test mounts. Real Linux FUSE mounts report `FUSE_SUPER_MAGIC`
+/// (0x65735546) via `fstatfs`, not `HF3FS_SUPER_MAGIC`.
+pub(crate) fn fd_is_hf3fs(fd: c_int) -> bool {
+    let mut magic: u32 = 0;
+    let rc = unsafe { libc::ioctl(fd, HF3FS_IOC_GET_MAGIC_NUM, &mut magic) };
+    if rc == 0 && magic == HF3FS_SUPER_MAGIC as u32 {
+        return true;
+    }
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatfs(fd, &mut st) };
+    rc == 0 && st.f_type as i64 == HF3FS_SUPER_MAGIC
+}
+
+/// Pure-Rust production mount point resolution: verify 3FS magic on an
 /// opened fd, canonicalize, then find the longest matching 3FS mount in
 /// `/proc/self/mountinfo`.
 pub fn resolve_3fs_mount_point(path: &Path) -> SysResult<PathBuf> {
     let file = open_for_fstat(path)?;
     let fd = file.as_raw_fd();
 
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatfs(fd, &mut st) };
-    if rc != 0 {
-        return Err(SysError::Errno(
-            std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO),
-        ));
-    }
-    if st.f_type as i64 != HF3FS_SUPER_MAGIC {
+    if !fd_is_hf3fs(fd) {
         return Err(SysError::NotOn3fs);
     }
 

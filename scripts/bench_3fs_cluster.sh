@@ -375,7 +375,7 @@ ssh_node() {
         -o BatchMode=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 \
         -o ServerAliveInterval=30 \
-        -o "ProxyJump=${SSH_USER}@${CLIENT_SSH_HOST}" \
+        -o "ProxyCommand=ssh -i '${SSH_KEY}' -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 -W %h:%p ${SSH_USER}@${CLIENT_SSH_HOST}" \
         "${SSH_USER}@${host}" "$remote_cmd"
 }
 
@@ -400,7 +400,7 @@ scp_to_node() {
     require_ssh_config
     scp -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 \
-        -o "ProxyJump=${SSH_USER}@${CLIENT_SSH_HOST}" \
+        -o "ProxyCommand=ssh -i '${SSH_KEY}' -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 -W %h:%p ${SSH_USER}@${CLIENT_SSH_HOST}" \
         -q "$local_path" "${SSH_USER}@${host}:${remote_path}"
 }
 
