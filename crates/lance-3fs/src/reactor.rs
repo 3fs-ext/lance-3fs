@@ -293,7 +293,7 @@ impl UsrBioShard {
                 static STRICT_BATCH_MAIN_LOGGED: AtomicBool = AtomicBool::new(false);
                 if !STRICT_BATCH_MAIN_LOGGED.swap(true, Ordering::Relaxed) {
                     log::info!(
-                        "lance-3fs: threefs_strict_batch=true ignored for main ABI library                          (HF3FS_IOR_STRICT_BATCH requires vnext)"
+                        "lance-3fs: threefs_strict_batch=true ignored for main ABI library (HF3FS_IOR_STRICT_BATCH requires vnext)"
                     );
                 }
                 0
@@ -1145,6 +1145,12 @@ impl UsrBioReactorPool {
                 Err(ThreeFsError::ShmExhausted { .. })
                     if self.config.fallback_pread_on_shm_exhausted =>
                 {
+                    static SHM_EXHAUSTED_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !SHM_EXHAUSTED_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+                        log::warn!(
+                            "lance-3fs: /dev/shm iov exhausted; falling back to pread for affected ranges (warned once)"
+                        );
+                    }
                     let batch_ranges: Vec<Range<u64>> =
                         batch.iter().map(|(_, r)| r.clone()).collect();
                     let bytes = pread_fallback_ranges(Arc::clone(&reg_file), batch_ranges).await?;

@@ -19,6 +19,8 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
       - name: Rust gates
         working-directory: lance-3fs
         run: |
@@ -43,6 +45,8 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

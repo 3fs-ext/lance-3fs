@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -126,3 +127,62 @@ def test_pickle_and_spawn_workers(tmp_path):
             for batch in loader:
                 seen += len(batch["id"])
         assert seen == rows * 2
+
+
+def test_vector_column_dataloader_collate(tmp_path):
+    try:
+        import torch  # type: ignore
+    except ImportError:
+        pytest.skip("torch is not installed")
+    rows = 256
+    dim = 16
+    expected = (np.arange(rows * dim, dtype=np.float32).reshape(rows, dim) % 97)
+    table = pa.table(
+        {
+            "id": pa.array(np.arange(rows, dtype=np.int64)),
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(expected.reshape(-1), type=pa.float32()), dim
+            ),
+        }
+    )
+    uri = f"threefs://{tmp_path}/vector_ds.lance"
+    session = lance_3fs.make_threefs_session(_mock=True)
+    lance.write_dataset(table, uri, session=session)
+    wrapper = lance_3fs.ThreeFsBatchDataset(
+        uri,
+        columns=["id", "vec"],
+        total_rows=rows,
+        _mock=True,
+    )
+    items = wrapper.__getitems__([0, 5])
+    assert isinstance(items[0]["vec"], np.ndarray)
+    assert items[0]["vec"].shape == (dim,)
+    np.testing.assert_array_equal(items[0]["vec"], expected[0])
+    np.testing.assert_array_equal(items[1]["vec"], expected[5])
+
+    loader = torch.utils.data.DataLoader(
+        wrapper,
+        batch_size=32,
+        num_workers=2,
+        multiprocessing_context="spawn",
+        persistent_workers=True,
+    )
+    seen = 0
+    for batch in loader:
+        assert isinstance(batch["vec"], torch.Tensor)
+        assert batch["vec"].shape == (32, dim)
+        np.testing.assert_array_equal(
+            batch["vec"].numpy(), expected[seen : seen + 32]
+        )
+        seen += batch["vec"].shape[0]
+    assert seen == rows
+
+    custom_loader = torch.utils.data.DataLoader(
+        wrapper,
+        batch_size=32,
+        collate_fn=lance_3fs.ThreeFsBatchDataset.collate_fn,
+    )
+    first = next(iter(custom_loader))
+    assert isinstance(first["vec"], torch.Tensor)
+    assert first["vec"].shape == (32, dim)
+    np.testing.assert_array_equal(first["vec"].numpy(), expected[:32])

@@ -362,8 +362,9 @@ fn io_errno(e: std::io::Error) -> SysError {
     SysError::Errno(e.raw_os_error().unwrap_or(libc::EIO))
 }
 
-/// Open `path` or its nearest existing ancestor read-only with O_CLOEXEC.
-fn open_for_fstat(path: &Path) -> SysResult<std::fs::File> {
+/// Open `path` or its nearest existing ancestor read-only with O_CLOEXEC,
+/// returning the opened file and the path that was actually opened.
+fn open_for_fstat(path: &Path) -> SysResult<(std::fs::File, PathBuf)> {
     let mut current = Some(path);
     loop {
         let Some(candidate) = current else {
@@ -374,7 +375,7 @@ fn open_for_fstat(path: &Path) -> SysResult<std::fs::File> {
             .custom_flags(libc::O_CLOEXEC)
             .open(candidate)
         {
-            Ok(file) => return Ok(file),
+            Ok(file) => return Ok((file, candidate.to_path_buf())),
             Err(e) => {
                 let errno = e.raw_os_error().unwrap_or(libc::EIO);
                 if errno == libc::ENOENT {
@@ -410,14 +411,14 @@ pub(crate) fn fd_is_hf3fs(fd: c_int) -> bool {
 /// opened fd, canonicalize, then find the longest matching 3FS mount in
 /// `/proc/self/mountinfo`.
 pub fn resolve_3fs_mount_point(path: &Path) -> SysResult<PathBuf> {
-    let file = open_for_fstat(path)?;
+    let (file, opened_path) = open_for_fstat(path)?;
     let fd = file.as_raw_fd();
 
     if !fd_is_hf3fs(fd) {
         return Err(SysError::NotOn3fs);
     }
 
-    let canonical = std::fs::canonicalize(path).map_err(io_errno)?;
+    let canonical = std::fs::canonicalize(&opened_path).map_err(io_errno)?;
     let mountinfo = std::fs::read("/proc/self/mountinfo").map_err(io_errno)?;
     let mounts = parse_hf3fs_mount_points(&mountinfo);
     let canonical_bytes = canonical.as_os_str().as_bytes();
@@ -805,6 +806,17 @@ mod tests {
         let err = norm.extract_mount_point_via_raw(&missing);
         assert_eq!(err, Err(SysError::Errno(libc::ENOENT)));
         assert_eq!(norm.raw().state.extract_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolve_nonexistent_subpath_is_not_on_3fs_not_enoent() {
+        let missing = std::env::temp_dir().join(format!(
+            "lance-3fs-nonexistent-{}-subdir/child",
+            std::process::id()
+        ));
+        let (_, opened) = open_for_fstat(&missing).unwrap();
+        assert!(opened.exists());
+        assert_eq!(resolve_3fs_mount_point(&missing), Err(SysError::NotOn3fs));
     }
 
     #[test]

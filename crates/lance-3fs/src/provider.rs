@@ -517,6 +517,8 @@ impl RangeReaderFactory for ThreeFsRangeReaderFactory {
             Arc::clone(ctx.io_tracker()),
             Arc::clone(stats),
             ctx.io_parallelism(),
+            // Used only for Footer tail-block reads; scheduler range
+            // coalescing is controlled separately by BackendConfig's `0`.
             self.config.coalesce_block_size.max(4096),
             self.config.max_batched_ranges,
             self.config.max_batched_read_bytes,

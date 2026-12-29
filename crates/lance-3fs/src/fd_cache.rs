@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hf3fs_usrbio_sys::{SysError, UsrBioSys};
+use hf3fs_usrbio_sys::{HF3FS_REG_FD_NO_DUPFD, SysError, ThreeFsAbiGeneration, UsrBioSys};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
@@ -256,7 +256,12 @@ impl RegisteredFdCache {
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
         };
-        if let Err(e) = unsafe { self.sys.reg_fd(raw_fd, 0) } {
+        let reg_flags = if self.sys.abi_generation() == ThreeFsAbiGeneration::Vnext {
+            HF3FS_REG_FD_NO_DUPFD
+        } else {
+            0
+        };
+        if let Err(e) = unsafe { self.sys.reg_fd(raw_fd, reg_flags) } {
             drop(file);
             let errno = match e {
                 SysError::Errno(code) => Some(code),

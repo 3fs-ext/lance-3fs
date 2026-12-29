@@ -357,18 +357,25 @@ fn leak_key(key: &str) -> &'static str {
 
 fn parse_bytes(value: &str) -> Result<u64, String> {
     let s = value.trim();
-    let (num, mult) = if let Some(v) = s.strip_suffix("GiB") {
-        (v, 1u64 << 30)
-    } else if let Some(v) = s.strip_suffix("MiB") {
-        (v, 1u64 << 20)
-    } else if let Some(v) = s.strip_suffix("KiB") {
-        (v, 1u64 << 10)
-    } else if let Some(v) = s.strip_suffix('B') {
-        (v, 1u64)
+    let lower = s.to_ascii_lowercase();
+    let (num_len, mult) = if lower.ends_with("gib") {
+        (s.len() - 3, 1u64 << 30)
+    } else if lower.ends_with("mib") {
+        (s.len() - 3, 1u64 << 20)
+    } else if lower.ends_with("kib") {
+        (s.len() - 3, 1u64 << 10)
+    } else if lower.ends_with("gb") {
+        (s.len() - 2, 1_000_000_000)
+    } else if lower.ends_with("mb") {
+        (s.len() - 2, 1_000_000)
+    } else if lower.ends_with("kb") {
+        (s.len() - 2, 1_000)
+    } else if lower.ends_with('b') {
+        (s.len() - 1, 1)
     } else {
-        (s, 1u64)
+        (s.len(), 1)
     };
-    let n: u64 = num
+    let n: u64 = s[..num_len]
         .trim()
         .parse()
         .map_err(|e: std::num::ParseIntError| e.to_string())?;
@@ -478,6 +485,27 @@ mod tests {
         assert!(cfg.fallback_non_3fs);
         assert!(cfg.strict_batch);
         assert!(!ThreeFsConfig::default().strict_batch);
+    }
+
+    #[test]
+    fn parse_bytes_case_insensitive_units() {
+        assert_eq!(parse_bytes("64MiB").unwrap(), 64 << 20);
+        assert_eq!(parse_bytes("64mib").unwrap(), 64 << 20);
+        assert_eq!(parse_bytes("64MIB").unwrap(), 64 << 20);
+        assert_eq!(parse_bytes("2GiB").unwrap(), 2 << 30);
+        assert_eq!(parse_bytes("2gib").unwrap(), 2 << 30);
+        assert_eq!(parse_bytes("16KiB").unwrap(), 16 << 10);
+        assert_eq!(parse_bytes("16kib").unwrap(), 16 << 10);
+        assert_eq!(parse_bytes("1GB").unwrap(), 1_000_000_000);
+        assert_eq!(parse_bytes("1gb").unwrap(), 1_000_000_000);
+        assert_eq!(parse_bytes("1MB").unwrap(), 1_000_000);
+        assert_eq!(parse_bytes("1mb").unwrap(), 1_000_000);
+        assert_eq!(parse_bytes("1KB").unwrap(), 1_000);
+        assert_eq!(parse_bytes("1kb").unwrap(), 1_000);
+        assert_eq!(parse_bytes("512B").unwrap(), 512);
+        assert_eq!(parse_bytes("512b").unwrap(), 512);
+        assert_eq!(parse_bytes("512").unwrap(), 512);
+        assert!(parse_bytes("12XB").is_err());
     }
 
     #[test]

@@ -5,6 +5,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+
 import lance
 from lance.lance import _StorageProvider
 from ._lance_3fs import _ThreeFsProvider, expected_lance_version, probe_environment
@@ -107,7 +110,68 @@ class ThreeFsBatchDataset:
         return self.__getitems__([index])[0]
 
     def __getitems__(self, indices: list[int]):
-        return self._ensure_open().take(indices, columns=self.columns).to_pylist()
+        table = self._ensure_open().take(indices, columns=self.columns)
+        rows: list[dict[str, Any]] = [{} for _ in range(table.num_rows)]
+        for name in table.column_names:
+            column = table.column(name)
+            matrix = _fixed_size_numeric_matrix(column)
+            if matrix is not None:
+                for i, row in enumerate(rows):
+                    row[name] = matrix[i]
+            else:
+                values = column.to_pylist()
+                for i, row in enumerate(rows):
+                    row[name] = values[i]
+        return rows
+
+    @staticmethod
+    def collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        """Collate row dicts, turning 1D NumPy vector views into stacked tensors."""
+        if not batch:
+            return {}
+        try:
+            import torch  # type: ignore
+        except ImportError:
+            torch = None
+        collated: dict[str, Any] = {}
+        for key in batch[0]:
+            values = [row[key] for row in batch]
+            first = values[0]
+            if isinstance(first, np.ndarray):
+                stacked = np.stack(values, axis=0)
+                collated[key] = (
+                    torch.from_numpy(stacked) if torch is not None else stacked
+                )
+            elif torch is not None and isinstance(first, (bool, int, float)):
+                collated[key] = torch.tensor(values)
+            else:
+                collated[key] = values
+        return collated
+
+
+def _fixed_size_numeric_matrix(column: pa.ChunkedArray) -> np.ndarray | None:
+    """Return a (row_count, list_size) view for null-free numeric FixedSizeList columns."""
+    column_type = column.type
+    if not pa.types.is_fixed_size_list(column_type):
+        return None
+    value_type = column_type.value_type
+    if not (pa.types.is_integer(value_type) or pa.types.is_floating(value_type)):
+        return None
+    if column.null_count:
+        return None
+    array = column.combine_chunks()
+    if array.null_count:
+        return None
+    values = array.values
+    if values.null_count:
+        return None
+    list_size = column_type.list_size
+    values = values.slice(array.offset * list_size, len(array) * list_size)
+    try:
+        flat = values.to_numpy(zero_copy_only=False)
+    except (pa.ArrowException, TypeError, ValueError):
+        return None
+    return flat.reshape(len(array), list_size)
 
 
 __all__ = [

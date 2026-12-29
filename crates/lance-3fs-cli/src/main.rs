@@ -33,23 +33,29 @@ fn rlimit_nofile() -> Option<u64> {
     (rc == 0).then_some(rl.rlim_cur)
 }
 
-fn probe(args: &[String]) -> i32 {
+fn probe(args: &[String]) -> Result<(), String> {
     let mut path: Option<PathBuf> = None;
     let mut lib_path: Option<PathBuf> = None;
     let mut require = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--path" if i + 1 < args.len() => {
-                path = Some(PathBuf::from(&args[i + 1]));
+            "--path" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --path".to_string())?;
+                path = Some(PathBuf::from(value));
                 i += 1;
             }
-            "--lib-path" if i + 1 < args.len() => {
-                lib_path = Some(PathBuf::from(&args[i + 1]));
+            "--lib-path" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --lib-path".to_string())?;
+                lib_path = Some(PathBuf::from(value));
                 i += 1;
             }
             "--require-3fs" => require = true,
-            _ => {}
+            other => return Err(format!("unknown argument for probe: {other}")),
         }
         i += 1;
     }
@@ -100,9 +106,9 @@ fn probe(args: &[String]) -> i32 {
         cfg.shards, cfg.iov_bytes, cfg.ior_entries, cfg.reaper_poll_ms
     );
     if require && (!lib_loaded || path_on_3fs == Some(false)) {
-        return 1;
+        return Err("--require-3fs probe check failed".to_string());
     }
-    0
+    Ok(())
 }
 
 fn make_batch(rows: usize) -> Result<RecordBatch, String> {
@@ -140,38 +146,55 @@ async fn bench(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--uri" if i + 1 < args.len() => {
-                uri = Some(args[i + 1].clone());
+            "--uri" => {
+                uri = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --uri".to_string())?
+                        .clone(),
+                );
                 i += 1;
             }
             "--mock" => mock = true,
-            "--rows" if i + 1 < args.len() => {
-                rows = args[i + 1]
+            "--rows" => {
+                rows = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --rows".to_string())?
                     .parse()
                     .map_err(|_| "invalid --rows".to_string())?;
                 i += 1;
             }
-            "--take-batch" if i + 1 < args.len() => {
-                take_batch = args[i + 1]
+            "--take-batch" => {
+                take_batch = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --take-batch".to_string())?
                     .parse()
                     .map_err(|_| "invalid --take-batch".to_string())?;
                 i += 1;
             }
-            "--project" if i + 1 < args.len() => {
-                project = Some(args[i + 1].clone());
+            "--project" => {
+                project = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --project".to_string())?
+                        .clone(),
+                );
                 i += 1;
             }
-            "--mode" if i + 1 < args.len() => {
-                match args[i + 1].as_str() {
-                    "all" | "scan" | "take" => mode = args[i + 1].clone(),
+            "--mode" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --mode".to_string())?;
+                match value.as_str() {
+                    "all" | "scan" | "take" => mode = value.clone(),
                     other => {
                         return Err(format!("invalid --mode {other} (expected all|scan|take)"));
                     }
                 }
                 i += 1;
             }
-            "--seed" if i + 1 < args.len() => {
-                seed = args[i + 1]
+            "--seed" => {
+                seed = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --seed".to_string())?
                     .parse()
                     .map_err(|_| "invalid --seed".to_string())?;
                 i += 1;
@@ -179,27 +202,46 @@ async fn bench(args: &[String]) -> Result<(), String> {
             "--no-zero-copy" => {
                 storage_opts.insert("threefs_zero_copy".into(), "false".into());
             }
-            "--shards" if i + 1 < args.len() => {
-                storage_opts.insert("threefs_shards".into(), args[i + 1].clone());
+            "--shards" => {
+                storage_opts.insert(
+                    "threefs_shards".into(),
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --shards".to_string())?
+                        .clone(),
+                );
                 i += 1;
             }
-            "--iov-mb" if i + 1 < args.len() => {
-                let mb: usize = args[i + 1]
+            "--iov-mb" => {
+                let mb: usize = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --iov-mb".to_string())?
                     .parse()
                     .map_err(|_| "invalid --iov-mb".to_string())?;
                 storage_opts.insert("threefs_iov_bytes".into(), (mb * 1024 * 1024).to_string());
                 i += 1;
             }
-            "--entries" if i + 1 < args.len() => {
-                storage_opts.insert("threefs_ior_entries".into(), args[i + 1].clone());
+            "--entries" => {
+                storage_opts.insert(
+                    "threefs_ior_entries".into(),
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --entries".to_string())?
+                        .clone(),
+                );
                 i += 1;
             }
-            "--batch-ranges" if i + 1 < args.len() => {
-                storage_opts.insert("threefs_max_batched_ranges".into(), args[i + 1].clone());
+            "--batch-ranges" => {
+                storage_opts.insert(
+                    "threefs_max_batched_ranges".into(),
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value for --batch-ranges".to_string())?
+                        .clone(),
+                );
                 i += 1;
             }
-            "--batch-bytes-mb" if i + 1 < args.len() => {
-                let mb: usize = args[i + 1]
+            "--batch-bytes-mb" => {
+                let mb: usize = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --batch-bytes-mb".to_string())?
                     .parse()
                     .map_err(|_| "invalid --batch-bytes-mb".to_string())?;
                 storage_opts.insert(
@@ -211,7 +253,7 @@ async fn bench(args: &[String]) -> Result<(), String> {
             "--strict-batch" => {
                 storage_opts.insert("threefs_strict_batch".into(), "true".into());
             }
-            _ => {}
+            other => return Err(format!("unknown argument for bench: {other}")),
         }
         i += 1;
     }
@@ -242,20 +284,28 @@ async fn bench(args: &[String]) -> Result<(), String> {
     ));
 
     let dataset = if tempdir.is_some() {
-        let batch = make_batch(rows)?;
-        let schema = batch.schema();
-        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        Dataset::write(
-            reader,
-            uri.as_str(),
-            Some(WriteParams {
-                mode: WriteMode::Create,
-                session: Some(Arc::clone(&session)),
-                ..Default::default()
-            }),
-        )
-        .await
-        .map_err(|e| e.to_string())?
+        {
+            let batch = make_batch(rows)?;
+            let schema = batch.schema();
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            Dataset::write(
+                reader,
+                uri.as_str(),
+                Some(WriteParams {
+                    mode: WriteMode::Create,
+                    session: Some(Arc::clone(&session)),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        lance::dataset::builder::DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::clone(&session))
+            .with_storage_options(storage_opts.clone())
+            .load()
+            .await
+            .map_err(|e| e.to_string())?
     } else {
         lance::dataset::builder::DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::clone(&session))
@@ -346,7 +396,13 @@ async fn bench(args: &[String]) -> Result<(), String> {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        Some("probe") => probe(&args[1..]),
+        Some("probe") => match probe(&args[1..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("probe failed: {e}");
+                1
+            }
+        },
         Some("bench") => match bench(&args[1..]).await {
             Ok(()) => 0,
             Err(e) => {
