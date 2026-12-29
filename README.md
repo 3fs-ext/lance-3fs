@@ -186,7 +186,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install "maturin>=1.7,<2" pyarrow numpy pytest torch
 
 # Build upstream pylance and pylance-3fs in lockstep
-maturin develop --locked --manifest-path ../lance/python/Cargo.toml
+(cd ../lance/python && maturin develop --locked)
 maturin develop --locked
 ```
 

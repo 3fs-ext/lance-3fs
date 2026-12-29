@@ -54,7 +54,7 @@ jobs:
           pip install "maturin>=1.7,<2" pytest pyarrow numpy
           (cd python && cargo fmt --all -- --check)
           (cd python && cargo clippy --all-targets -- -D warnings)
-          maturin develop --locked --manifest-path ../lance/python/Cargo.toml
+          (cd ../lance/python && maturin develop --locked)
           maturin develop --locked
           pytest -v python/tests/test_threefs_dataset.py
           python python/examples/pytorch_dataloader.py --mock
