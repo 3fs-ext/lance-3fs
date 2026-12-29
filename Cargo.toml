@@ -15,11 +15,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.0"
 license = "Apache-2.0"
-repository = "https://github.com/lance-format/lance-3fs"
+repository = "https://github.com/gavin-ygy/lance-3fs"
 authors = ["The Lance Authors"]
 
 [workspace.dependencies]
-# Note relative path: lance-3fs lives at lance-format/lance-3fs, upstream at lance-format/lance
+# Note relative path: lance-3fs lives next to upstream lance in the workspace
 lance-core = { path = "../lance/rust/lance-core" }
 lance-io = { path = "../lance/rust/lance-io", default-features = false }
 lance = { path = "../lance/rust/lance", default-features = false }
