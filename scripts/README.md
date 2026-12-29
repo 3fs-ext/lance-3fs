@@ -149,14 +149,14 @@ Backends (`BENCH_BACKENDS`):
 
 ### Driver notes / M4 follow-ups
 
-- `lance-3fs-bench` currently exposes `probe` and `bench --uri --take-batch`;
-  `bench` performs a scan followed by a take in one process. `bench_3fs_run.py`
-  parses the separate `[BENCH] scan` / `[BENCH] take` lines and records both,
-  but does not yet have scan-only / take-only / projection flags or
-  alloc/prep/lazy-shard counters. For the cleanest per-case production numbers
-  in M4, extend the CLI with those counters/flags; the matrix driver already
-  stores any extra fields and records `alloc/prep failures` as `0/0` only when
-  the output exposes them.
+- `lance-3fs-bench` exposes `probe` and `bench` with `--mode all|scan|take`
+  (separate scan/take timing), `--project`, `--seed`, `--no-zero-copy`,
+  `--strict-batch`, and the pool/batch knobs `--shards`, `--iov-mb`,
+  `--entries`, `--batch-ranges`, `--batch-bytes-mb` (all passed through by
+  `bench_3fs_run.py`). `bench` prints `[BENCH] scan` / `[BENCH] take` /
+  `[BENCH] io` lines which the matrix driver parses per case; alloc/prep/
+  lazy-shard counters are still not exposed and `alloc/prep failures` is
+  recorded only when the output provides them (`-` otherwise).
 - The archived `3fs_bench` harness is useful for dataset writing and FUSE /
   USRBIO PR1/PR2 comparison, but its USRBIO provider does an iov → `Bytes`
   copy; use `threefs_prod` for the production zero-copy claim.
