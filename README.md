@@ -115,7 +115,7 @@ Measured on a 5-node Alibaba Cloud `ecs.c9i.4xlarge` cluster (16 vCPU, 32 GiB RA
   git -C lance checkout feat/reader-batch-ranges
 
   # 2. Clone lance-3fs next to `lance/`
-  git clone https://github.com/gavin-ygy/lance-3fs.git lance-3fs
+  git clone https://github.com/3fs-ext/lance-3fs.git lance-3fs
   cd lance-3fs
   ```
 
